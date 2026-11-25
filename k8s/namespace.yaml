@@ -28,3 +28,6 @@ metadata:
   labels:
     app: sentiment-analyzer     # Identifies this namespace belongs to our app
     monitoring: enabled          # Tells Prometheus to watch resources in this namespace
+    # AWS Load Balancer Controller injects a readiness gate so a pod only
+    # counts as Ready once the ALB target is healthy (safe rolling updates).
+    elbv2.k8s.aws/pod-readiness-gate-inject: enabled

@@ -1,0 +1,13 @@
+# Tool configuration only — this project is deployed as a container, not a package.
+
+[tool.black]
+target-version = ["py312"]
+
+[tool.pytest.ini_options]
+testpaths = ["app/tests"]
+markers = [
+    "integration: loads the real HuggingFace model (needs network or a warm HF cache)",
+]
+filterwarnings = [
+    "error::DeprecationWarning:app.*",
+]

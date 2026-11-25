@@ -1,0 +1,13 @@
+# Teaches kustomize about the Argo Rollout CRD so the hashed name of the
+# generated ConfigMap is propagated into the Rollout's envFrom (without this,
+# the Rollout would reference a ConfigMap name that doesn't exist).
+#
+# Images need no entry: kustomize's images transformer already rewrites
+# spec/template/spec/containers[]/image on every kind, including Rollout.
+
+nameReference:
+  - kind: ConfigMap
+    version: v1
+    fieldSpecs:
+      - path: spec/template/spec/containers/envFrom/configMapRef/name
+        kind: Rollout

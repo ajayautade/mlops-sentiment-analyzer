@@ -6,7 +6,7 @@
 # ==============================================================================
 
 terraform {
-  required_version = ">= 1.7.0"
+  required_version = ">= 1.10.0" # S3 native state locking (use_lockfile)
 
   required_providers {
     aws = {
@@ -21,17 +21,18 @@ terraform {
       source  = "hashicorp/helm"
       version = "~> 2.12"
     }
+    random = {
+      source  = "hashicorp/random"
+      version = "~> 3.6"
+    }
   }
 
-  # Remote state backend — uncomment after creating the S3 bucket manually
-  # or via a separate bootstrap Terraform config
-  # backend "s3" {
-  #   bucket         = "mlops-sentiment-analyzer-tfstate"
-  #   key            = "terraform.tfstate"
-  #   region         = "ap-south-1"
-  #   dynamodb_table = "terraform-state-lock"
-  #   encrypt        = true
-  # }
+  # Remote state in S3 with native lockfile locking (no DynamoDB needed).
+  # Settings come from a per-environment file so dev and prod never share a
+  # state file:
+  #   terraform init -backend-config=environments/dev/backend.hcl
+  # The bucket is created once by the stack in bootstrap/ (see README).
+  backend "s3" {}
 }
 
 # ──────────────────────── AWS Provider ────────────────────────

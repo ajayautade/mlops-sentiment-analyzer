@@ -1,0 +1,7 @@
+# Development & CI dependencies (not installed in the production image)
+-r requirements.txt
+
+pytest==8.3.5
+httpx==0.28.1
+flake8==7.1.2
+black==25.1.0

@@ -1,0 +1,135 @@
+# ==============================================================================
+# PrometheusRule — alerts for the Sentiment Analyzer
+# ==============================================================================
+#
+# Loaded by the kube-prometheus-stack Prometheus (label release: monitoring)
+# and routed through its Alertmanager. View firing alerts:
+#   kubectl port-forward -n monitoring svc/monitoring-kube-prometheus-prometheus 9090
+#   → http://localhost:9090/alerts
+#
+# Groups:
+#   availability — targets down, model not loaded
+#   performance  — 5xx error rate, p95 inference latency, HPA at max
+#   model-quality — confidence drop (an early, label-free drift signal)
+#   abuse        — sustained rate limiting / auth failures
+#
+# ==============================================================================
+
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: sentiment-analyzer-alerts
+  namespace: mlops
+  labels:
+    app: sentiment-analyzer
+    release: monitoring
+spec:
+  groups:
+    - name: sentiment-analyzer.availability
+      rules:
+        - alert: SentimentAnalyzerDown
+          expr: absent(up{namespace="mlops", service="sentiment-analyzer"} == 1)
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: No Sentiment Analyzer pod is being scraped successfully
+            description: Prometheus has had no healthy scrape target in namespace mlops for 5 minutes.
+
+        - alert: SentimentModelNotReady
+          expr: model_ready{namespace="mlops"} == 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Model not loaded on pod {{ $labels.pod }}"
+            description: The pod is running but its model failed to load or is still loading after 5 minutes.
+
+    - name: sentiment-analyzer.performance
+      rules:
+        - alert: SentimentAnalyzerHighErrorRate
+          expr: |
+            sum(rate(http_requests_total{namespace="mlops", status=~"5.."}[5m]))
+              /
+            sum(rate(http_requests_total{namespace="mlops"}[5m]))
+              > 0.05
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "{{ $value | humanizePercentage }} of requests are failing with 5xx"
+            description: More than 5% of HTTP requests returned a server error over the last 5 minutes.
+
+        - alert: SentimentAnalyzerHighLatency
+          expr: |
+            histogram_quantile(0.95,
+              sum by (le) (rate(prediction_latency_seconds_bucket{namespace="mlops", endpoint="/predict"}[5m]))
+            ) > 0.5
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "p95 inference latency is {{ $value | humanizeDuration }}"
+            description: p95 single-prediction latency has exceeded 500ms for 10 minutes. Check CPU throttling and HPA headroom.
+
+        - alert: SentimentAnalyzerHPAMaxedOut
+          expr: |
+            max by (namespace, horizontalpodautoscaler) (kube_horizontalpodautoscaler_status_current_replicas{namespace="mlops"})
+              >=
+            max by (namespace, horizontalpodautoscaler) (kube_horizontalpodautoscaler_spec_max_replicas{namespace="mlops"})
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: HPA has been at max replicas for 15 minutes
+            description: Autoscaling has no headroom left. Raise maxReplicas or node group capacity.
+
+    - name: sentiment-analyzer.model-quality
+      rules:
+        # Recording rule used by the dashboard and the alert below
+        - record: sentiment:prediction_confidence:avg_1h
+          expr: |
+            sum(rate(prediction_confidence_score_sum{namespace="mlops"}[1h]))
+              /
+            sum(rate(prediction_confidence_score_count{namespace="mlops"}[1h]))
+
+        - alert: SentimentModelConfidenceDrop
+          expr: |
+            sentiment:prediction_confidence:avg_1h < 0.80
+              and
+            sum(increase(prediction_confidence_score_count{namespace="mlops"}[1h])) > 100
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Average model confidence fell to {{ $value | humanize }}"
+            description: >-
+              Mean prediction confidence over the last hour is below 0.80 (normally ~0.95+).
+              Incoming text may have drifted away from the model's training data.
+
+        - alert: SentimentModelLowConfidenceShare
+          expr: |
+            (
+              sum(rate(prediction_confidence_score_bucket{namespace="mlops", le="0.7"}[1h]))
+                /
+              sum(rate(prediction_confidence_score_count{namespace="mlops"}[1h]))
+            ) > 0.25
+              and
+            sum(increase(prediction_confidence_score_count{namespace="mlops"}[1h])) > 100
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $value | humanizePercentage }} of predictions have confidence <= 0.7"
+            description: An unusually large share of uncertain predictions — a likely sign of input drift.
+
+    - name: sentiment-analyzer.abuse
+      rules:
+        - alert: SentimentAnalyzerRequestsRejected
+          expr: sum by (reason) (rate(requests_rejected_total{namespace="mlops"}[5m])) > 1
+          for: 10m
+          labels:
+            severity: info
+          annotations:
+            summary: "Sustained {{ $labels.reason }} rejections ({{ $value | humanize }}/s)"
+            description: Clients are being rate limited or failing API-key auth. Check for abuse or a misconfigured client.

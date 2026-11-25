@@ -82,7 +82,7 @@ module "ebs_csi_irsa" {
   source  = "terraform-aws-modules/iam/aws//modules/iam-role-for-service-accounts-eks"
   version = "~> 5.34"
 
-  role_name             = "${var.project_name}-ebs-csi-role"
+  role_name             = "${local.name}-ebs-csi-role"
   attach_ebs_csi_policy = true
 
   oidc_providers = {
@@ -93,6 +93,6 @@ module "ebs_csi_irsa" {
   }
 
   tags = {
-    Name = "${var.project_name}-ebs-csi-irsa"
+    Name = "${local.name}-ebs-csi-irsa"
   }
 }

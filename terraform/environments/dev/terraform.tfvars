@@ -8,7 +8,7 @@ aws_region      = "ap-south-1"
 environment     = "dev"
 project_name    = "mlops-sentiment"
 cluster_name    = "mlops-sentiment-dev"
-cluster_version = "1.31"
+cluster_version = "1.35"
 vpc_cidr        = "10.0.0.0/16"
 
 # m7i-flex.large: 2 vCPU, 8GB RAM — good for AI model serving

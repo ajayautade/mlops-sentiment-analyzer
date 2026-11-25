@@ -42,9 +42,9 @@ variable "cluster_name" {
 }
 
 variable "cluster_version" {
-  description = "Kubernetes version for the EKS cluster"
+  description = "Kubernetes version for the EKS cluster (keep within EKS standard support to avoid extended-support fees)"
   type        = string
-  default     = "1.31"
+  default     = "1.35"
 }
 
 variable "node_instance_types" {
@@ -69,4 +69,28 @@ variable "node_desired_size" {
   description = "Desired number of worker nodes"
   type        = number
   default     = 2
+}
+
+# ──────────────────────── CI/CD & Access ────────────────────────
+
+variable "github_repository" {
+  description = "GitHub repo (owner/name) whose main-branch workflows may assume the CI role via OIDC"
+  type        = string
+  default     = "ajayautade/mlops-sentiment-analyzer"
+}
+
+variable "create_ecr_repository" {
+  description = <<-EOT
+    Create the shared ECR repository and the GitHub Actions CI role in this
+    environment. Images are built once and shared, so exactly one environment
+    per AWS account sets this to true (dev); the others look the repo up.
+  EOT
+  type        = bool
+  default     = true
+}
+
+variable "expose_dashboards_publicly" {
+  description = "Give ArgoCD and Grafana public LoadBalancers. Default false: reach them with kubectl port-forward."
+  type        = bool
+  default     = false
 }

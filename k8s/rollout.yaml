@@ -1,0 +1,182 @@
+# ==============================================================================
+# Argo Rollout — MLOps Sentiment Analyzer
+# ==============================================================================
+#
+# PURPOSE:
+#   Runs the FastAPI + HuggingFace model pods. This is an Argo Rollouts
+#   `Rollout` instead of a plain Deployment so that new versions go out as a
+#   CANARY: a small slice of pods runs the new image first, and an automated
+#   Prometheus analysis (analysis-template.yaml) checks its error rate and
+#   readiness before the rollout continues. A failing canary is aborted and
+#   rolled back automatically.
+#
+# CANARY STEPS (no traffic router, so weight = share of pods):
+#   25% of pods → wait 2 min → analysis → 50% → wait 2 min → analysis → 100%
+#   The very first deployment (no stable version yet) skips the steps.
+#
+# IMAGE:
+#   The `image:` below is a placeholder. The real ECR image and tag are set in
+#   kustomization.yaml (`images:`), which CI updates on every build with
+#   `kustomize edit set image`. Do not hardcode a registry here.
+#
+# REPLICAS:
+#   Deliberately not set — the HPA (hpa.yaml) owns the replica count. Setting
+#   it here would make ArgoCD's selfHeal fight the autoscaler.
+#
+# CONFIG:
+#   Environment comes from the generated ConfigMap (config.env) and the
+#   optional `sentiment-analyzer-secrets` Secret (API_KEYS). Because the
+#   ConfigMap name carries a content hash, editing config.env automatically
+#   rolls out new pods.
+#
+# ==============================================================================
+
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  name: sentiment-analyzer
+  namespace: mlops
+  labels:
+    app: sentiment-analyzer
+spec:
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app: sentiment-analyzer
+
+  strategy:
+    canary:
+      maxSurge: 1
+      maxUnavailable: 0
+      steps:
+        - setWeight: 25
+        - pause: { duration: 2m }
+        - analysis:
+            templates:
+              - templateName: sentiment-analyzer-canary
+            args:
+              - name: canary-hash
+                valueFrom:
+                  podTemplateHashValue: Latest
+        - setWeight: 50
+        - pause: { duration: 2m }
+        - analysis:
+            templates:
+              - templateName: sentiment-analyzer-canary
+            args:
+              - name: canary-hash
+                valueFrom:
+                  podTemplateHashValue: Latest
+
+  template:
+    metadata:
+      labels:
+        app: sentiment-analyzer
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+    spec:
+      automountServiceAccountToken: false   # The app never calls the K8s API
+      terminationGracePeriodSeconds: 30
+
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001                    # Matches the numeric UID in the Dockerfile
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+
+      containers:
+        - name: sentiment-analyzer
+          image: mlops-sentiment-api        # Rewritten by kustomization.yaml `images:`
+          imagePullPolicy: IfNotPresent     # Tags are immutable commit SHAs
+
+          ports:
+            - containerPort: 8080
+              name: http
+              protocol: TCP
+
+          envFrom:
+            - configMapRef:
+                name: sentiment-analyzer-config
+            - secretRef:
+                name: sentiment-analyzer-secrets
+                optional: true              # Only needed when API keys are enabled
+
+          # ──────── Resources ────────
+          # PyTorch + DistilBERT + FastAPI settle around 600-800Mi RSS. The
+          # request sits above that so the scheduler reserves real headroom;
+          # memory is NOT an HPA signal (it doesn't move with load).
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "1000m"                  # Matches OMP_NUM_THREADS=1 in config.env
+              memory: "1536Mi"
+
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+
+          # ──────── Probes ────────
+          # startup + readiness use /health (200 only once the model is loaded).
+          # liveness uses /livez, which only checks the process is responsive,
+          # so a slow model load or a busy pod is never killed by mistake.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+            failureThreshold: 36            # Up to 3 minutes to load the model
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: http
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+
+          # Give the ALB time to deregister the pod before it stops accepting
+          # connections, so scale-downs and rollouts drop no requests.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "10"]
+
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+
+      # ──────── Spreading ────────
+      # Prefer different nodes and AZs, but never leave pods Pending because
+      # of it (there is no cluster autoscaler to add nodes).
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: sentiment-analyzer
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: sentiment-analyzer

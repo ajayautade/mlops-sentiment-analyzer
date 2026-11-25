@@ -1,97 +1,108 @@
 """
-AI Model loading and inference logic.
-Handles HuggingFace model lifecycle with singleton pattern and performance tracking.
+AI model loading and inference logic.
+
+`SentimentModel` wraps a HuggingFace text-classification pipeline, records
+Prometheus metrics, and serialises inference behind a lock so concurrent
+requests (served from FastAPI's threadpool) never share the pipeline at once.
+The app uses the module-level `model` instance; tests can build their own
+instance with a fake `pipeline_factory`.
 """
 
-import time
 import logging
-from typing import Optional
+import threading
+import time
+from typing import Any, Callable, Optional
 
-from transformers import pipeline, Pipeline
-
+from app.config import Settings, settings as default_settings
 from app.metrics import (
+    MODEL_INFO,
     MODEL_LOAD_TIME_SECONDS,
     MODEL_READY,
-    MODEL_INFO,
-    PREDICTION_LATENCY_SECONDS,
     PREDICTION_CONFIDENCE,
-    PREDICTION_REQUESTS_TOTAL,
     PREDICTION_ERRORS_TOTAL,
+    PREDICTION_LATENCY_SECONDS,
+    PREDICTION_REQUESTS_TOTAL,
     REQUEST_TEXT_LENGTH,
 )
 
 logger = logging.getLogger(__name__)
 
-# ──────────────────────── Configuration ────────────────────────
-
-MODEL_NAME = "distilbert/distilbert-base-uncased-finetuned-sst-2-english"
-MODEL_VERSION = "1.0.0"
 MODEL_TASK = "sentiment-analysis"
-MAX_INPUT_LENGTH = 512
 SUPPORTED_LABELS = ["POSITIVE", "NEGATIVE"]
 
+PipelineFactory = Callable[[Settings], Any]
 
-# ──────────────────────── Singleton Model Manager ────────────────────────
+
+def _huggingface_pipeline(s: Settings) -> Any:
+    # Imported lazily so unit tests with a fake pipeline skip the heavy import.
+    from transformers import pipeline
+
+    return pipeline(
+        task=MODEL_TASK,
+        model=s.model_name,
+        revision=s.model_revision,
+        truncation=True,
+        max_length=s.max_input_length,
+    )
 
 
 class SentimentModel:
-    """
-    Singleton wrapper around the HuggingFace sentiment analysis pipeline.
-    Manages model lifecycle, inference, and metrics tracking.
-    """
+    """Lifecycle, inference and metrics for the sentiment model."""
 
-    _instance: Optional["SentimentModel"] = None
-    _pipeline: Optional[Pipeline] = None
-    _is_loaded: bool = False
-    _load_time: float = 0.0
-    _total_predictions: int = 0
+    def __init__(
+        self,
+        settings: Settings = default_settings,
+        pipeline_factory: Optional[PipelineFactory] = None,
+    ) -> None:
+        self._settings = settings
+        self._pipeline_factory = pipeline_factory or _huggingface_pipeline
+        self._pipeline: Any = None
+        self._load_time = 0.0
+        self._total_predictions = 0
+        self._load_lock = threading.Lock()
+        self._inference_lock = threading.Lock()
+        self._stats_lock = threading.Lock()
 
-    def __new__(cls) -> "SentimentModel":
-        if cls._instance is None:
-            cls._instance = super().__new__(cls)
-        return cls._instance
+    # ──────────────────────── Lifecycle ────────────────────────
 
     def load(self) -> None:
-        """Load the HuggingFace model. Call once at application startup."""
-        if self._is_loaded:
-            logger.info("Model already loaded, skipping.")
-            return
+        """Load the model. Safe to call more than once."""
+        with self._load_lock:
+            if self._pipeline is not None:
+                logger.info("Model already loaded, skipping.")
+                return
 
-        logger.info(f"Loading model: {MODEL_NAME} ...")
-        start_time = time.perf_counter()
+            s = self._settings
+            logger.info(f"Loading model: {s.model_name} @ {s.model_revision} ...")
+            start_time = time.perf_counter()
 
-        try:
-            self._pipeline = pipeline(
-                task=MODEL_TASK,
-                model=MODEL_NAME,
-                truncation=True,
-                max_length=MAX_INPUT_LENGTH,
-            )
+            try:
+                pipe = self._pipeline_factory(s)
+            except Exception as e:
+                MODEL_READY.set(0)
+                PREDICTION_ERRORS_TOTAL.labels(error_type="model_load_failure").inc()
+                logger.error(f"Failed to load model: {e}")
+                raise
+
             self._load_time = time.perf_counter() - start_time
-            self._is_loaded = True
+            self._pipeline = pipe
 
-            # Record metrics
             MODEL_LOAD_TIME_SECONDS.set(self._load_time)
             MODEL_READY.set(1)
             MODEL_INFO.info(
                 {
-                    "name": MODEL_NAME,
-                    "version": MODEL_VERSION,
+                    "name": s.model_name,
+                    "revision": s.model_revision,
+                    "version": s.model_version,
                     "task": MODEL_TASK,
-                    "device": str(self._pipeline.device),
+                    "device": self.device,
                 }
             )
-
             logger.info(
-                f"Model loaded successfully in {self._load_time:.2f}s "
-                f"on device: {self._pipeline.device}"
+                f"Model loaded successfully in {self._load_time:.2f}s on device: {self.device}"
             )
 
-        except Exception as e:
-            MODEL_READY.set(0)
-            PREDICTION_ERRORS_TOTAL.labels(error_type="model_load_failure").inc()
-            logger.error(f"Failed to load model: {e}")
-            raise
+    # ──────────────────────── Inference ────────────────────────
 
     def predict(self, text: str) -> dict:
         """
@@ -100,63 +111,71 @@ class SentimentModel:
         Returns:
             dict with keys: sentiment, confidence, latency_ms
         """
-        if not self._is_loaded or self._pipeline is None:
-            raise RuntimeError("Model is not loaded. Call load() first.")
+        result = self._infer([text], endpoint="/predict")[0]
+        del result["text"]
+        return result
 
-        # Track input length
-        REQUEST_TEXT_LENGTH.observe(len(text))
+    def predict_batch(self, texts: list[str]) -> list[dict]:
+        """
+        Run sentiment analysis on several texts in one batched forward pass.
+
+        Returns:
+            List of dicts with keys: text, sentiment, confidence, latency_ms
+            (latency_ms is the batch latency amortised per text).
+        """
+        return self._infer(texts, endpoint="/predict/batch")
+
+    def _infer(self, texts: list[str], endpoint: str) -> list[dict]:
+        if self._pipeline is None:
+            raise RuntimeError("Model is not loaded. Call load() first.")
+        if not texts:
+            return []
+
+        for text in texts:
+            REQUEST_TEXT_LENGTH.observe(len(text))
 
         start_time = time.perf_counter()
-
         try:
-            result = self._pipeline(text)[0]
-            latency = time.perf_counter() - start_time
-            latency_ms = latency * 1000
+            with self._inference_lock:
+                raw = self._pipeline(texts, batch_size=self._settings.batch_size)
+        except Exception as e:
+            PREDICTION_ERRORS_TOTAL.labels(error_type="inference_failure").inc()
+            PREDICTION_REQUESTS_TOTAL.labels(sentiment="unknown", status="error").inc(
+                len(texts)
+            )
+            logger.error(f"Inference error: {e}")
+            raise
 
-            sentiment = result["label"]
-            confidence = round(result["score"], 4)
+        latency = time.perf_counter() - start_time
+        PREDICTION_LATENCY_SECONDS.labels(endpoint=endpoint).observe(latency)
+        per_text_ms = round(latency * 1000 / len(texts), 2)
 
-            # Record metrics
-            PREDICTION_LATENCY_SECONDS.labels(endpoint="/predict").observe(latency)
+        results = []
+        for text, item in zip(texts, raw):
+            sentiment = item["label"]
+            confidence = round(float(item["score"]), 4)
             PREDICTION_CONFIDENCE.observe(confidence)
             PREDICTION_REQUESTS_TOTAL.labels(
                 sentiment=sentiment, status="success"
             ).inc()
-            self._total_predictions += 1
+            results.append(
+                {
+                    "text": text,
+                    "sentiment": sentiment,
+                    "confidence": confidence,
+                    "latency_ms": per_text_ms,
+                }
+            )
 
-            return {
-                "sentiment": sentiment,
-                "confidence": confidence,
-                "latency_ms": round(latency_ms, 2),
-            }
-
-        except Exception as e:
-            PREDICTION_ERRORS_TOTAL.labels(error_type="inference_failure").inc()
-            PREDICTION_REQUESTS_TOTAL.labels(sentiment="unknown", status="error").inc()
-            logger.error(f"Inference error: {e}")
-            raise
-
-    def predict_batch(self, texts: list[str]) -> list[dict]:
-        """
-        Run sentiment analysis on a batch of texts.
-
-        Returns:
-            List of dicts, each with keys: text, sentiment, confidence, latency_ms
-        """
-        if not self._is_loaded or self._pipeline is None:
-            raise RuntimeError("Model is not loaded. Call load() first.")
-
-        results = []
-        for text in texts:
-            result = self.predict(text)
-            result["text"] = text
-            results.append(result)
-
+        with self._stats_lock:
+            self._total_predictions += len(results)
         return results
+
+    # ──────────────────────── Properties ────────────────────────
 
     @property
     def is_loaded(self) -> bool:
-        return self._is_loaded
+        return self._pipeline is not None
 
     @property
     def device(self) -> str:
@@ -172,6 +191,10 @@ class SentimentModel:
     def load_time(self) -> float:
         return self._load_time
 
+    @property
+    def settings(self) -> Settings:
+        return self._settings
 
-# Module-level singleton instance
+
+# Module-level instance used by the FastAPI app
 model = SentimentModel()

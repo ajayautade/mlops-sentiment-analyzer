@@ -3,246 +3,260 @@ MLOps Sentiment Analyzer — FastAPI Application
 
 A production-grade REST API serving a HuggingFace sentiment analysis model.
 Includes health checks, batch predictions, Prometheus metrics, and model info.
+
+Inference endpoints are plain `def` functions on purpose: FastAPI runs them in
+its threadpool, so CPU-bound model calls never block the event loop (and
+therefore never delay /health and /livez probe responses).
 """
 
+import logging
 import os
 import time
-import logging
 from contextlib import asynccontextmanager
+from typing import Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from starlette.responses import Response
 
+from app.config import Settings, settings as default_settings
+from app.metrics import BATCH_SIZE, HTTP_REQUEST_DURATION_SECONDS, HTTP_REQUESTS_TOTAL
 from app.model import (
-    model,
-    MODEL_NAME,
-    MODEL_VERSION,
     MODEL_TASK,
-    MAX_INPUT_LENGTH,
     SUPPORTED_LABELS,
+    SentimentModel,
+    model as default_model,
 )
 from app.schemas import (
-    PredictionRequest,
-    PredictionResponse,
     BatchPredictionRequest,
     BatchPredictionResponse,
-    SentimentResult,
     HealthResponse,
     ModelInfoResponse,
+    PredictionRequest,
+    PredictionResponse,
+    SentimentResult,
 )
-from app.metrics import BATCH_SIZE
+from app.security import RateLimiter, enforce_rate_limit, require_api_key
 
-# ──────────────────────── Logging ────────────────────────
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
-)
 logger = logging.getLogger(__name__)
 
-# ──────────────────────── App Startup / Shutdown ────────────────────────
-
-APP_START_TIME: float = 0.0
+STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    """Load the AI model on startup, cleanup on shutdown."""
-    global APP_START_TIME
-    APP_START_TIME = time.time()
-
-    logger.info("Starting MLOps Sentiment Analyzer...")
-    model.load()
-    logger.info("Application ready to serve predictions!")
-
-    yield  # App is running
-
-    logger.info("Shutting down MLOps Sentiment Analyzer...")
+def _configure_logging(level: str) -> None:
+    logging.basicConfig(
+        level=getattr(logging, level, logging.INFO),
+        format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
 
 
-# ──────────────────────── FastAPI App ────────────────────────
+def create_app(
+    settings: Settings = default_settings,
+    sentiment_model: Optional[SentimentModel] = None,
+) -> FastAPI:
+    """Build the FastAPI app. Tests pass their own settings and model."""
+    _configure_logging(settings.log_level)
+    model = sentiment_model or default_model
 
-app = FastAPI(
-    title="MLOps Sentiment Analyzer",
-    description=(
-        "Production-grade AI sentiment analysis API. "
-        "Deployed on AWS EKS with ArgoCD GitOps, Terraform IaC, "
-        "and Prometheus/Grafana monitoring."
-    ),
-    version=MODEL_VERSION,
-    lifespan=lifespan,
-    docs_url="/docs",
-    redoc_url="/redoc",
-)
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.start_time = time.time()
+        logger.info("Starting MLOps Sentiment Analyzer...")
+        model.load()
+        logger.info("Application ready to serve predictions!")
+        yield
+        logger.info("Shutting down MLOps Sentiment Analyzer...")
 
-# CORS middleware (allow all for demo; restrict in production)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+    app = FastAPI(
+        title="MLOps Sentiment Analyzer",
+        description=(
+            "Production-grade AI sentiment analysis API. "
+            "Deployed on AWS EKS with ArgoCD GitOps, Terraform IaC, "
+            "and Prometheus/Grafana monitoring."
+        ),
+        version=settings.model_version,
+        lifespan=lifespan,
+        docs_url="/docs",
+        redoc_url="/redoc",
+    )
+    app.state.settings = settings
+    app.state.model = model
+    app.state.rate_limiter = RateLimiter(settings.rate_limit_per_minute)
+    app.state.start_time = 0.0
 
+    if settings.cors_allow_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=settings.cors_allow_origins,
+            allow_methods=["GET", "POST"],
+            allow_headers=["Content-Type", "X-API-Key"],
+        )
 
-# Mount static files directory if it exists
-static_dir = os.path.join(os.path.dirname(__file__), "static")
-if os.path.exists(static_dir):
-    app.mount("/static", StaticFiles(directory=static_dir), name="static")
+    @app.middleware("http")
+    async def record_http_metrics(request: Request, call_next):
+        start = time.perf_counter()
+        status = 500
+        try:
+            response = await call_next(request)
+            status = response.status_code
+            return response
+        finally:
+            route = request.scope.get("route")
+            route_path = getattr(route, "path", "unmatched")
+            HTTP_REQUESTS_TOTAL.labels(
+                method=request.method, route=route_path, status=str(status)
+            ).inc()
+            HTTP_REQUEST_DURATION_SECONDS.labels(
+                method=request.method, route=route_path
+            ).observe(time.perf_counter() - start)
 
+    if os.path.isdir(STATIC_DIR):
+        app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
-# ──────────────────────── Endpoints ────────────────────────
+    guards = [Depends(enforce_rate_limit), Depends(require_api_key)]
 
+    # ──────────────────────── Predictions ────────────────────────
 
-@app.post("/predict", response_model=PredictionResponse, tags=["Predictions"])
-async def predict(request: PredictionRequest):
-    """
-    Run sentiment analysis on a single text.
+    @app.post(
+        "/predict",
+        response_model=PredictionResponse,
+        tags=["Predictions"],
+        dependencies=guards,
+    )
+    def predict(request: PredictionRequest):
+        """
+        Run sentiment analysis on a single text.
 
-    Returns the predicted sentiment (POSITIVE/NEGATIVE),
-    confidence score, and inference latency.
-    """
-    try:
-        result = model.predict(request.text)
+        Returns the predicted sentiment (POSITIVE/NEGATIVE),
+        confidence score, and inference latency.
+        """
+        try:
+            result = model.predict(request.text)
+        except RuntimeError as e:
+            raise HTTPException(status_code=503, detail=f"Model not ready: {e}")
+        except Exception:
+            logger.exception("Prediction failed")
+            raise HTTPException(status_code=500, detail="Prediction failed")
 
         return PredictionResponse(
             text=request.text,
             sentiment=result["sentiment"],
             confidence=result["confidence"],
-            model_name=MODEL_NAME,
-            model_version=MODEL_VERSION,
+            model_name=settings.model_name,
+            model_version=settings.model_version,
             latency_ms=result["latency_ms"],
         )
 
-    except RuntimeError as e:
-        raise HTTPException(status_code=503, detail=f"Model not ready: {e}")
-    except Exception as e:
-        logger.error(f"Prediction failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Prediction failed: {str(e)}")
+    @app.post(
+        "/predict/batch",
+        response_model=BatchPredictionResponse,
+        tags=["Predictions"],
+        dependencies=guards,
+    )
+    def predict_batch(request: BatchPredictionRequest):
+        """
+        Run sentiment analysis on a batch of texts (max 32) in one forward pass.
 
-
-@app.post(
-    "/predict/batch", response_model=BatchPredictionResponse, tags=["Predictions"]
-)
-async def predict_batch(request: BatchPredictionRequest):
-    """
-    Run sentiment analysis on a batch of texts (max 32).
-
-    More efficient than calling /predict multiple times.
-    """
-    try:
+        More efficient than calling /predict multiple times.
+        """
         BATCH_SIZE.set(len(request.texts))
         start_time = time.perf_counter()
-
-        raw_results = model.predict_batch(request.texts)
+        try:
+            raw_results = model.predict_batch(request.texts)
+        except RuntimeError as e:
+            raise HTTPException(status_code=503, detail=f"Model not ready: {e}")
+        except Exception:
+            logger.exception("Batch prediction failed")
+            raise HTTPException(status_code=500, detail="Batch prediction failed")
         total_latency_ms = (time.perf_counter() - start_time) * 1000
 
-        results = [
-            SentimentResult(
-                text=r["text"],
-                sentiment=r["sentiment"],
-                confidence=r["confidence"],
-                latency_ms=r["latency_ms"],
-            )
-            for r in raw_results
-        ]
-
         return BatchPredictionResponse(
-            results=results,
-            total_texts=len(results),
+            results=[SentimentResult(**r) for r in raw_results],
+            total_texts=len(raw_results),
             total_latency_ms=round(total_latency_ms, 2),
-            model_name=MODEL_NAME,
-            model_version=MODEL_VERSION,
+            model_name=settings.model_name,
+            model_version=settings.model_version,
         )
 
-    except RuntimeError as e:
-        raise HTTPException(status_code=503, detail=f"Model not ready: {e}")
-    except Exception as e:
-        logger.error(f"Batch prediction failed: {e}")
-        raise HTTPException(
-            status_code=500, detail=f"Batch prediction failed: {str(e)}"
+    # ──────────────────────── Operations ────────────────────────
+
+    @app.get("/health", response_model=HealthResponse, tags=["Operations"])
+    async def health_check():
+        """
+        Readiness check: 200 only once the model is loaded, 503 otherwise.
+        Used by the Kubernetes startup and readiness probes.
+        """
+        start = app.state.start_time
+        uptime = time.time() - start if start > 0 else 0.0
+        loaded = model.is_loaded
+
+        return JSONResponse(
+            status_code=200 if loaded else 503,
+            content=HealthResponse(
+                status="healthy" if loaded else "unhealthy",
+                model_loaded=loaded,
+                model_name=settings.model_name if loaded else None,
+                model_version=settings.model_version,
+                uptime_seconds=round(uptime, 2),
+            ).model_dump(),
         )
 
+    @app.get("/livez", tags=["Operations"])
+    async def liveness():
+        """Liveness check: the process and event loop are responsive."""
+        return {"status": "alive"}
 
-@app.get("/health", response_model=HealthResponse, tags=["Operations"])
-async def health_check():
-    """
-    Health check endpoint for Kubernetes liveness/readiness probes.
+    @app.get("/model/info", response_model=ModelInfoResponse, tags=["Operations"])
+    async def model_info():
+        """Get detailed information about the currently loaded AI model."""
+        if not model.is_loaded:
+            raise HTTPException(status_code=503, detail="Model not loaded")
 
-    Returns model status and uptime information.
-    """
-    uptime = time.time() - APP_START_TIME if APP_START_TIME > 0 else 0.0
+        return ModelInfoResponse(
+            model_name=settings.model_name,
+            model_revision=settings.model_revision,
+            model_version=settings.model_version,
+            model_task=MODEL_TASK,
+            max_input_length=settings.max_input_length,
+            supported_labels=SUPPORTED_LABELS,
+            device=model.device,
+            total_predictions=model.total_predictions,
+        )
 
-    status = "healthy" if model.is_loaded else "unhealthy"
-    status_code = 200 if model.is_loaded else 503
+    @app.get("/metrics", tags=["Operations"], include_in_schema=False)
+    async def metrics():
+        """Prometheus metrics endpoint (scraped via the ServiceMonitor)."""
+        return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
-    return JSONResponse(
-        status_code=status_code,
-        content=HealthResponse(
-            status=status,
-            model_loaded=model.is_loaded,
-            model_name=MODEL_NAME if model.is_loaded else None,
-            model_version=MODEL_VERSION,
-            uptime_seconds=round(uptime, 2),
-        ).model_dump(),
-    )
+    # ──────────────────────── General ────────────────────────
 
+    @app.get("/api/info", tags=["General"])
+    async def api_info():
+        """Information endpoint with API metadata."""
+        return {
+            "service": "MLOps Sentiment Analyzer",
+            "version": settings.model_version,
+            "description": "AI-powered sentiment analysis API",
+            "docs": "/docs",
+            "health": "/health",
+            "model_info": "/model/info",
+            "auth_required": bool(settings.api_keys),
+            "status": "running",
+        }
 
-@app.get("/model/info", response_model=ModelInfoResponse, tags=["Operations"])
-async def model_info():
-    """
-    Get detailed information about the currently loaded AI model.
-    """
-    if not model.is_loaded:
-        raise HTTPException(status_code=503, detail="Model not loaded")
+    @app.get("/", tags=["General"])
+    async def root():
+        """Root endpoint serves the Web GUI."""
+        index = os.path.join(STATIC_DIR, "index.html")
+        if os.path.exists(index):
+            return FileResponse(index)
+        return await api_info()
 
-    return ModelInfoResponse(
-        model_name=MODEL_NAME,
-        model_version=MODEL_VERSION,
-        model_task=MODEL_TASK,
-        max_input_length=MAX_INPUT_LENGTH,
-        supported_labels=SUPPORTED_LABELS,
-        device=model.device,
-        total_predictions=model.total_predictions,
-    )
-
-
-@app.get("/metrics", tags=["Operations"], include_in_schema=False)
-async def metrics():
-    """
-    Prometheus metrics endpoint.
-
-    Scraped by Prometheus to collect prediction latency,
-    throughput, confidence scores, and model health metrics.
-    """
-    return Response(
-        content=generate_latest(),
-        media_type=CONTENT_TYPE_LATEST,
-    )
+    return app
 
 
-@app.get("/api/info", tags=["General"])
-async def api_info():
-    """Information endpoint with API metadata."""
-    return {
-        "service": "MLOps Sentiment Analyzer",
-        "version": MODEL_VERSION,
-        "description": "AI-powered sentiment analysis API",
-        "docs": "/docs",
-        "health": "/health",
-        "model_info": "/model/info",
-        "status": "running",
-    }
-
-
-@app.get("/", tags=["General"])
-async def root():
-    """Root endpoint serves the Web GUI."""
-    static_file = os.path.join(os.path.dirname(__file__), "static", "index.html")
-    if os.path.exists(static_file):
-        return FileResponse(static_file)
-    return await api_info()
+app = create_app()

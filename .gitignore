@@ -27,9 +27,9 @@ env/
 Thumbs.db
 
 # Terraform
-terraform/.terraform/
-terraform/*.tfstate
-terraform/*.tfstate.backup
+**/.terraform/
+terraform/**/*.tfstate
+terraform/**/*.tfstate.*
 terraform/*.tfvars
 !terraform/environments/
 
@@ -49,3 +49,6 @@ htmlcov/
 
 # Logs
 *.log
+
+# Local AI instructions
+CLAUDE.md

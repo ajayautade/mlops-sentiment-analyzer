@@ -3,14 +3,25 @@ Pydantic V2 schemas for request/response models.
 Used by FastAPI for automatic validation, serialization, and OpenAPI docs.
 """
 
-from pydantic import BaseModel, Field
-from typing import Optional
-from datetime import datetime
+from datetime import datetime, timezone
+from typing import Annotated, Optional
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+
+class _Model(BaseModel):
+    # Allow field names like `model_name` without Pydantic's namespace warning.
+    model_config = ConfigDict(protected_namespaces=())
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
 
 # ──────────────────────── Request Models ────────────────────────
 
 
-class PredictionRequest(BaseModel):
+class PredictionRequest(_Model):
     """Request body for sentiment prediction."""
 
     text: str = Field(
@@ -22,21 +33,23 @@ class PredictionRequest(BaseModel):
     )
 
 
-class BatchPredictionRequest(BaseModel):
+class BatchPredictionRequest(_Model):
     """Request body for batch sentiment predictions."""
 
-    texts: list[str] = Field(
-        ...,
-        min_length=1,
-        max_length=32,
-        description="List of texts to analyze (max 32 per batch)",
+    texts: list[Annotated[str, StringConstraints(min_length=1, max_length=5000)]] = (
+        Field(
+            ...,
+            min_length=1,
+            max_length=32,
+            description="List of texts to analyze (max 32 per batch)",
+        )
     )
 
 
 # ──────────────────────── Response Models ────────────────────────
 
 
-class SentimentResult(BaseModel):
+class SentimentResult(_Model):
     """Individual sentiment analysis result."""
 
     text: str = Field(..., description="Original input text")
@@ -49,7 +62,7 @@ class SentimentResult(BaseModel):
     latency_ms: float = Field(..., description="Inference time in milliseconds")
 
 
-class PredictionResponse(BaseModel):
+class PredictionResponse(_Model):
     """Response for a single prediction request."""
 
     text: str
@@ -58,10 +71,10 @@ class PredictionResponse(BaseModel):
     model_name: str
     model_version: str
     latency_ms: float
-    timestamp: datetime = Field(default_factory=datetime.utcnow)
+    timestamp: datetime = Field(default_factory=_utcnow)
 
 
-class BatchPredictionResponse(BaseModel):
+class BatchPredictionResponse(_Model):
     """Response for a batch prediction request."""
 
     results: list[SentimentResult]
@@ -69,10 +82,10 @@ class BatchPredictionResponse(BaseModel):
     total_latency_ms: float
     model_name: str
     model_version: str
-    timestamp: datetime = Field(default_factory=datetime.utcnow)
+    timestamp: datetime = Field(default_factory=_utcnow)
 
 
-class HealthResponse(BaseModel):
+class HealthResponse(_Model):
     """Response for health check endpoint."""
 
     status: str = Field(..., description="Service health status")
@@ -86,10 +99,11 @@ class HealthResponse(BaseModel):
     uptime_seconds: float = Field(..., description="Service uptime in seconds")
 
 
-class ModelInfoResponse(BaseModel):
+class ModelInfoResponse(_Model):
     """Response for model information endpoint."""
 
     model_name: str
+    model_revision: str
     model_version: str
     model_task: str
     max_input_length: int

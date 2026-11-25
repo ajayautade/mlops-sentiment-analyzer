@@ -1,0 +1,23 @@
+# ==============================================================================
+# PodDisruptionBudget — MLOps Sentiment Analyzer
+# ==============================================================================
+#
+# PURPOSE:
+#   Voluntary disruptions (node upgrades, `kubectl drain`, node group
+#   rotation) may evict at most one pod at a time and never the last ready
+#   one, so the API stays up during cluster maintenance.
+#
+# ==============================================================================
+
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: sentiment-analyzer
+  namespace: mlops
+  labels:
+    app: sentiment-analyzer
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: sentiment-analyzer

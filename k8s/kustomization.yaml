@@ -1,0 +1,57 @@
+# ==============================================================================
+# Kustomization — everything ArgoCD deploys from k8s/
+# ==============================================================================
+# ArgoCD detects this file and renders the directory with kustomize.
+# Preview locally:   kubectl kustomize k8s/
+#
+# CI updates the image tag on every build (do not edit `images:` by hand
+# unless rolling back):
+#   cd k8s && kustomize edit set image mlops-sentiment-api=<registry>/mlops-sentiment-api:<sha>
+# ==============================================================================
+
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - namespace.yaml
+  - rollout.yaml
+  - analysis-template.yaml
+  - service.yaml
+  - ingress.yaml
+  - hpa.yaml
+  - pdb.yaml
+  - service-monitor.yaml
+  - prometheus-rules.yaml
+
+configurations:
+  - kustomizeconfig/rollout.yaml
+
+configMapGenerator:
+  # App config; hashed name => config changes trigger a rollout.
+  # Old copies are kept (Prune=false): stable/rolled-back pods still reference
+  # them, and a restart would fail if ArgoCD had deleted them.
+  - name: sentiment-analyzer-config
+    namespace: mlops
+    envs:
+      - config.env
+    options:
+      labels:
+        app: sentiment-analyzer
+      annotations:
+        argocd.argoproj.io/sync-options: Prune=false
+        argocd.argoproj.io/compare-options: IgnoreExtraneous
+  # Grafana dashboard, picked up by the Grafana sidecar (grafana_dashboard=1)
+  - name: sentiment-analyzer-dashboard
+    namespace: mlops
+    files:
+      - dashboards/sentiment-analyzer.json
+    options:
+      disableNameSuffixHash: true
+      labels:
+        app: sentiment-analyzer
+        grafana_dashboard: "1"
+
+images:
+  - name: mlops-sentiment-api
+    newName: 735395977162.dkr.ecr.ap-south-1.amazonaws.com/mlops-sentiment-api
+    newTag: f0e32c4f4f1c7a6fb25de4ac7713fdf31fd401d1

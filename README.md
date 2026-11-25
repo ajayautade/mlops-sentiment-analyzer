@@ -26,7 +26,7 @@
 - [Kubernetes Deployment Details](#-kubernetes-deployment-details)
 - [Monitoring & Observability](#-monitoring--observability)
 - [Terraform Infrastructure Details](#-terraform-infrastructure-details)
-- [GitHub Secrets Configuration](#-github-secrets-configuration)
+- [GitHub Actions Setup](#-github-actions-setup)
 - [Cleanup](#-cleanup)
 
 ---
@@ -37,12 +37,13 @@ This project demonstrates a **complete AI DevOps (MLOps) pipeline** by deploying
 
 - **AI Model Serving** — A pre-trained HuggingFace DistilBERT sentiment analysis model served via a FastAPI REST API
 - **Containerization** — Multi-stage Docker build optimized for ML workloads (~800MB vs 3GB naive build)
-- **Infrastructure as Code** — All AWS resources (VPC, EKS, ECR, S3) provisioned through modular Terraform
+- **Infrastructure as Code** — All AWS resources (VPC, EKS, ECR, ALB controller, S3, IAM) provisioned through Terraform with remote, locked state
 - **GitOps Continuous Delivery** — ArgoCD watches the GitHub repo and auto-deploys any changes to the K8s cluster
-- **CI Pipeline** — GitHub Actions runs tests, linting, security scanning, builds, and pushes images on every commit
+- **Progressive Delivery** — Argo Rollouts ships each release as a canary and rolls back automatically if Prometheus analysis fails
+- **CI Pipeline** — GitHub Actions runs tests, linting, security scanning, builds, and pushes images on every commit — authenticated to AWS via OIDC, no stored keys
 - **Interactive Web GUI** — A beautifully designed, glassmorphism-styled frontend built with Tailwind CSS and Vanilla JS to interact with the AI instantaneously from your browser window!
-- **Auto-Scaling** — Horizontal Pod Autoscaler scales AI pods 2→10 based on real-time CPU/Memory usage
-- **Monitoring** — Prometheus scrapes custom AI metrics (inference latency, confidence scores, prediction count) and Grafana visualizes them
+- **Auto-Scaling** — Horizontal Pod Autoscaler scales AI pods 2→10 based on real-time CPU usage
+- **Monitoring & Alerting** — Prometheus scrapes custom AI metrics, alerts on errors, latency and confidence drift, and a Git-provisioned Grafana dashboard visualizes them
 - **Troubleshooting Guide** — Comprehensive documentation of real-world deployment issues mapping solutions for EKS constraints, disk limits, and Docker builds: [TROUBLESHOOTING.md](TROUBLESHOOTING.md)
 
 ### Why This Project Stands Out
@@ -89,13 +90,13 @@ This project demonstrates a **complete AI DevOps (MLOps) pipeline** by deploying
                                  ▼
                     ┌────────────────────────┐
                     │  Docker Build & Push   │
-                    │  ► Docker Hub          │
+                    │  ► AWS ECR (immutable) │
                     └──────────┬─────────────┘
                                │
                                ▼
                     ┌────────────────────────┐
                     │  Update image tag in   │
-                    │  k8s/deployment.yaml   │
+                    │  k8s/kustomization.yaml│
                     │  (Git Commit)          │
                     └──────────┬─────────────┘
                                │
@@ -116,7 +117,7 @@ This project demonstrates a **complete AI DevOps (MLOps) pipeline** by deploying
 │  │  │                  detects change                           │ │             │
 │  │  │                          ▼                                │ │             │
 │  │  │   ┌─────────────────────────────────────────────────┐   │ │             │
-│  │  │   │  AI Model Deployment (2-10 pods via HPA)        │   │ │             │
+│  │  │   │  AI Model Rollout (canary, 2-10 pods via HPA)   │   │ │             │
 │  │  │   │  ► FastAPI + HuggingFace DistilBERT             │   │ │             │
 │  │  │   │  ► POST /predict → Sentiment Analysis           │   │ │             │
 │  │  │   │  ► GET /metrics → Prometheus Metrics            │   │ │             │
@@ -166,32 +167,27 @@ The developer makes a change — it could be:
 
 ### Step 2: GitHub Actions CI Pipeline Triggers
 
-When code is pushed to `main`, GitHub Actions automatically kicks off 5 sequential jobs:
+When code is pushed to `main`, GitHub Actions runs three checks in parallel, then builds and deploys:
 
 ```
 Push to main
     │
-    ├── Job 1: 🧪 TEST
-    │   └── Run pytest on app/tests/ (24 tests)
-    │       ├── test_api.py — API integration tests
-    │       └── test_model.py — Model inference tests
+    ├── 🔍 LINT ────────── black --check + flake8
+    ├── 🧪 TEST ────────── unit tests (fake model, seconds)
+    │                      + integration tests (real pinned model, cached)
+    ├── 🔒 SCAN ────────── Trivy: CRITICAL vulnerabilities + leaked secrets
     │
-    ├── Job 2: 🔍 LINT
-    │   ├── Run flake8 (code style)
-    │   └── Run black --check (formatting)
+    ▼ (all three pass)
+    🐳 BUILD & PUSH
+    │   ├── Authenticate to AWS via GitHub OIDC (no stored keys)
+    │   ├── Buildx build with layer cache
+    │   ├── Trivy scan of the built image
+    │   └── Push <account>.dkr.ecr.ap-south-1.amazonaws.com/mlops-sentiment-api:<commit-sha>
     │
-    ├── Job 3: 🔒 SECURITY SCAN
-    │   └── Trivy scans for CRITICAL/HIGH vulnerabilities
-    │
-    ├── Job 4: 🐳 BUILD & PUSH
-    │   ├── Build multi-stage Docker image
-    │   ├── Tag with Git commit SHA (e.g., ajayautade/mlops-sentiment-api:abc123)
-    │   ├── Run Trivy container scan on built image
-    │   └── Push to Docker Hub
-    │
-    └── Job 5: 🔄 UPDATE K8s MANIFESTS
-        ├── Update image tag in k8s/deployment.yaml
-        ├── Git commit: "ci: update image tag to abc123"
+    ▼
+    🔄 UPDATE K8s MANIFESTS
+        ├── kustomize edit set image (k8s/kustomization.yaml)
+        ├── Git commit: "ci: deploy image abc1234"
         └── Git push (THIS triggers ArgoCD!)
 ```
 
@@ -207,39 +203,36 @@ source:
   path: k8s  # Watches this directory for changes
 ```
 
-ArgoCD continuously polls the repo (every ~3 minutes by default). When it sees the updated `deployment.yaml` with a new image tag:
+ArgoCD continuously polls the repo (every ~3 minutes by default) and renders `k8s/` with Kustomize. When it sees the new image tag in `kustomization.yaml`:
 
 1. **Detect Drift** — ArgoCD compares Git state vs. cluster state
 2. **Auto-Sync** — Since `automated.selfHeal: true`, ArgoCD automatically applies the changes
 3. **Prune** — Removes any resources deleted from Git (`prune: true`)
 
-### Step 4: Kubernetes Rolling Update
+### Step 4: Canary Release with Automated Analysis
 
-When ArgoCD applies the new deployment, Kubernetes performs a **zero-downtime rolling update**:
+The app runs as an **Argo Rollout**, so a new version is never shipped to all pods at once:
 
 ```
-Current State: 2 pods running v1
+Current State: 2 pods running v1 (stable)
                     │
                     ▼
-Step 1: Create 1 new pod with v2 (maxSurge: 1)
-        [v1] [v1] [v2-starting]
+Step 1: setWeight 25% → 1 canary pod with v2 starts
+        (startup probe waits for the model to load; ALB readiness gate
+         waits until the ALB sees the pod as healthy)
+        [v1] [v1] [v2-canary]
+                    │  pause 2 min
+                    ▼
+Step 2: Analysis — Prometheus queries for the CANARY pods only:
+        error rate < 5%?   model_ready == 1?   (3 checks, 30s apart)
+        ├── ❌ fails → rollout aborted, canary removed, v1 keeps serving
+        └── ✅ passes
+                    ▼
+Step 3: setWeight 50% → pause 2 min → analysis again
                     │
                     ▼
-Step 2: Wait for v2 pod readiness probe (/health returns 200)
-        (readinessProbe waits for AI model to load ~15-20 seconds)
-        [v1] [v1] [v2-ready ✅]
-                    │
-                    ▼
-Step 3: Remove 1 old v1 pod (maxUnavailable: 0)
-        [v1] [v2] 
-                    │
-                    ▼
-Step 4: Create another v2 pod, wait for ready
-        [v1] [v2] [v2-starting]
-                    │
-                    ▼
-Step 5: Remove last v1 pod
-        [v2] [v2] ✅ Zero downtime!
+Step 4: Promote: all pods run v2, old ReplicaSet scaled down
+        [v2] [v2] ✅ Zero downtime, automatic rollback on failure
 ```
 
 ### Step 5: AI Model Serves Predictions
@@ -248,7 +241,7 @@ The FastAPI application is now running on EKS with the new version:
 
 ```bash
 # User sends a prediction request
-curl -X POST http://<LOAD_BALANCER_URL>/predict \
+curl -X POST http://<ALB_HOSTNAME>/predict \
   -H "Content-Type: application/json" \
   -d '{"text": "I am so grateful and happy with my name Ajay"}'
 
@@ -341,20 +334,17 @@ Grafana dashboards show real-time visualizations:
 ```
 T+0s    Developer runs: git push origin main
 T+5s    GitHub Actions workflow starts
-T+30s   Tests pass (pytest)
-T+45s   Linting passes (flake8 + black)
-T+60s   Security scan passes (Trivy)
-T+180s  Docker image built and pushed to Docker Hub
-T+200s  K8s manifest updated with new image tag, committed to Git
-T+380s  ArgoCD detects change (polls every 3 min)
-T+400s  ArgoCD starts rolling update
-T+430s  New pod starts, AI model begins loading (~20s)
-T+450s  Readiness probe passes, new pod receives traffic
-T+480s  Old pod drained and terminated
-T+480s  ✅ DEPLOYMENT COMPLETE — Zero downtime!
+T+60s   Lint, unit + integration tests, Trivy scan pass (in parallel)
+T+240s  Image built (layer cache), scanned and pushed to ECR
+T+260s  kustomization.yaml updated with the new image tag, committed to Git
+T+440s  ArgoCD detects the change (polls every 3 min) and syncs
+T+470s  Canary pod starts, model loads, passes readiness
+T+590s  First analysis passes → 50% of pods on the new version
+T+740s  Second analysis passes → promoted to 100%
+T+770s  ✅ DEPLOYMENT COMPLETE — zero downtime, auto-rollback armed
 ```
 
-**Total time from code push to production: ~8 minutes**
+**Total time from code push to fully promoted: ~13 minutes** (most of it deliberate canary bake time)
 
 ---
 
@@ -362,21 +352,23 @@ T+480s  ✅ DEPLOYMENT COMPLETE — Zero downtime!
 
 | Category | Technology | Version | Purpose |
 |----------|-----------|---------|---------|
-| **AI/ML** | HuggingFace Transformers | 4.49.0 | Pre-trained sentiment analysis model |
-| **ML Backend** | PyTorch | 2.6.0 | Deep learning inference engine |
-| **API Framework** | FastAPI | 0.115.8 | High-performance async REST API |
-| **ASGI Server** | Uvicorn | 0.34.0 | Production-grade Python server |
+| **AI/ML** | HuggingFace Transformers | 4.49.0 | Pre-trained sentiment model, pinned to an exact HF commit |
+| **ML Backend** | PyTorch (CPU build) | 2.6.0 | Inference engine |
+| **API Framework** | FastAPI | 0.115.8 | REST API; inference runs in a threadpool |
+| **ASGI Server** | Uvicorn | 0.34.0 | Production Python server |
 | **Validation** | Pydantic V2 | 2.10.6 | Request/response schema validation |
-| **Container** | Docker | Multi-stage | Optimized ML container (~800MB) |
-| **IaC** | Terraform | >= 1.7 | AWS infrastructure provisioning |
-| **Cloud** | AWS | EKS, ECR, S3, VPC | Managed Kubernetes + storage |
-| **K8s Version** | Kubernetes | 1.31 | Container orchestration |
-| **GitOps CD** | ArgoCD | 7.7.12 | Declarative continuous delivery |
-| **CI** | GitHub Actions | v4 | Automated testing and building |
-| **Monitoring** | Prometheus | (kube-prometheus-stack 68.4.0) | Metrics collection |
-| **Dashboards** | Grafana | (kube-prometheus-stack 68.4.0) | Metrics visualization |
-| **Security** | Trivy | latest | Vulnerability scanning |
-| **Testing** | pytest | 8.3.5 | Python unit + integration tests |
+| **Container** | Docker | Multi-stage | Non-root, read-only-rootfs compatible, model baked in |
+| **IaC** | Terraform | >= 1.10 | AWS infrastructure, S3 remote state with lockfile locking |
+| **Cloud** | AWS | EKS, ECR, ALB, S3, VPC, IAM | Managed Kubernetes, registry, load balancing |
+| **K8s Version** | Kubernetes | 1.35 | Container orchestration |
+| **GitOps CD** | ArgoCD + Kustomize | chart 7.7.12 | Declarative continuous delivery |
+| **Progressive Delivery** | Argo Rollouts | v1.10 (chart 2.43.12) | Canary releases with automated Prometheus analysis |
+| **Ingress** | AWS Load Balancer Controller | v2.17.1 | Internet-facing ALB → pod IPs |
+| **CI** | GitHub Actions + OIDC | — | Test, scan, build and deploy without stored AWS keys |
+| **Monitoring** | Prometheus + Alertmanager | kube-prometheus-stack 68.4.0 | Metrics, recording rules and alerts |
+| **Dashboards** | Grafana | kube-prometheus-stack 68.4.0 | Dashboard provisioned from Git |
+| **Security** | Trivy | action v0.36.0 | Vulnerability + secret scanning |
+| **Testing** | pytest | 8.3.5 | Fast unit tests (fake model) + integration tests (real model) |
 
 ---
 
@@ -386,73 +378,57 @@ T+480s  ✅ DEPLOYMENT COMPLETE — Zero downtime!
 mlops-sentiment-analyzer/
 │
 ├── app/                              # ── AI Model Application ──
-│   ├── __init__.py
-│   ├── main.py                       # FastAPI app — 6 REST endpoints
-│   │                                 #   POST /predict        → Single text sentiment analysis
-│   │                                 #   POST /predict/batch  → Batch analysis (up to 32 texts)
-│   │                                 #   GET  /health         → K8s readiness/liveness probe
-│   │                                 #   GET  /model/info     → Model metadata & prediction count
-│   │                                 #   GET  /metrics        → Prometheus metrics endpoint
-│   │                                 #   GET  /docs           → Swagger UI documentation
-│   │
-│   ├── model.py                      # Singleton model manager
-│   │                                 #   - Loads HuggingFace DistilBERT on startup
-│   │                                 #   - Handles inference with latency tracking
-│   │                                 #   - Records Prometheus metrics automatically
-│   │
+│   ├── main.py                       # create_app() factory + endpoints:
+│   │                                 #   POST /predict, /predict/batch → inference (API-key + rate-limit guarded)
+│   │                                 #   GET  /health  → readiness (200 only once the model is loaded)
+│   │                                 #   GET  /livez   → liveness (process responsive)
+│   │                                 #   GET  /model/info, /metrics, /api/info, /docs, /  (Web GUI)
+│   ├── config.py                     # All settings from env vars (model name + pinned revision, limits, keys)
+│   ├── model.py                      # SentimentModel: load, batched inference, metrics, thread-safety
+│   ├── security.py                   # Per-client rate limiter + optional X-API-Key auth
 │   ├── schemas.py                    # Pydantic V2 request/response models
-│   │                                 #   - PredictionRequest, PredictionResponse
-│   │                                 #   - BatchPredictionRequest/Response
-│   │                                 #   - HealthResponse, ModelInfoResponse
-│   │
-│   ├── metrics.py                    # Custom Prometheus metrics definitions
-│   │                                 #   - prediction_requests_total (Counter)
-│   │                                 #   - prediction_latency_seconds (Histogram)
-│   │                                 #   - prediction_confidence_score (Histogram)
-│   │                                 #   - model_ready (Gauge)
-│   │
-│   └── tests/                        # ── Test Suite (24 tests) ──
-│       ├── __init__.py
-│       ├── test_api.py               # API integration tests (12 tests)
-│       └── test_model.py             # Model unit tests (12 tests)
+│   ├── metrics.py                    # Prometheus metrics (model + HTTP + rejections)
+│   ├── static/index.html             # Web GUI
+│   └── tests/
+│       ├── conftest.py               # FakePipeline + fixtures
+│       ├── test_unit.py              # Fast tests, no model download
+│       ├── test_api.py               # Integration: API against the real model
+│       └── test_model.py             # Integration: model loading + inference
 │
-├── k8s/                              # ── Kubernetes Manifests ──
-│   ├── namespace.yaml                # mlops namespace
-│   ├── configmap.yaml                # App config (model name, version, log level)
-│   ├── deployment.yaml               # AI model deployment (2 replicas, 3 health probes)
-│   ├── service.yaml                  # LoadBalancer service (port 80 → 8080)
-│   ├── hpa.yaml                      # Horizontal Pod Autoscaler (2-10 pods)
-│   └── service-monitor.yaml          # Prometheus ServiceMonitor (scrape /metrics)
+├── k8s/                              # ── Everything ArgoCD deploys (Kustomize) ──
+│   ├── kustomization.yaml            # Resource list, generated ConfigMap, image tag (set by CI)
+│   ├── config.env                    # App config → hashed ConfigMap (edits auto-roll pods)
+│   ├── rollout.yaml                  # Argo Rollout: canary strategy, hardened pod spec
+│   ├── analysis-template.yaml        # Canary checks (error rate, model ready) via Prometheus
+│   ├── service.yaml                  # ClusterIP service
+│   ├── ingress.yaml                  # Internet-facing ALB (blocks /metrics)
+│   ├── hpa.yaml                      # CPU-based autoscaling of the Rollout (2-10 pods)
+│   ├── pdb.yaml                      # PodDisruptionBudget (minAvailable: 1)
+│   ├── service-monitor.yaml          # Prometheus scrape config
+│   ├── prometheus-rules.yaml         # Alerts + recording rules (incl. confidence drift)
+│   ├── dashboards/                   # Grafana dashboard JSON (loaded by the Grafana sidecar)
+│   ├── kustomizeconfig/              # Teaches kustomize about the Rollout CRD
+│   └── namespace.yaml
 │
 ├── terraform/                        # ── Infrastructure as Code ──
-│   ├── providers.tf                  # AWS, Kubernetes, Helm providers
-│   ├── variables.tf                  # All configurable parameters
-│   ├── vpc.tf                        # VPC + 2 AZ subnets + NAT Gateway
-│   ├── eks.tf                        # EKS cluster + managed node group
-│   ├── ecr.tf                        # ECR container registry + lifecycle policies
-│   ├── s3.tf                         # S3 bucket for model artifacts (versioned, encrypted)
-│   ├── argocd.tf                     # ArgoCD Helm installation
-│   ├── monitoring.tf                 # Prometheus + Grafana Helm installation
-│   ├── outputs.tf                    # Output values (ECR URL, kubectl command, etc.)
-│   ├── README.md                     # Terraform quick-start guide
-│   └── environments/
-│       ├── dev/terraform.tfvars      # Dev settings (t3.medium, 2 nodes)
-│       └── prod/terraform.tfvars     # Prod settings (t3.large, 3 nodes)
+│   ├── bootstrap/                    # One-time: state bucket + GitHub OIDC provider
+│   ├── vpc.tf / eks.tf / ecr.tf / s3.tf
+│   ├── alb-controller.tf             # AWS Load Balancer Controller (IRSA, official IAM policy)
+│   ├── argo-rollouts.tf              # Argo Rollouts controller
+│   ├── argocd.tf / monitoring.tf     # ArgoCD, Prometheus/Grafana/Alertmanager
+│   ├── github-oidc.tf                # CI role (ECR push only, main branch only)
+│   ├── policies/                     # Vendored IAM policy for the LB controller
+│   └── environments/{dev,prod}/      # terraform.tfvars + backend.hcl per environment
 │
-├── argocd/                           # ── GitOps Configuration ──
-│   └── application.yaml              # ArgoCD Application (auto-sync, self-heal, prune)
-│
-├── .github/workflows/                # ── CI Pipeline ──
-│   └── ci-pipeline.yml               # GitHub Actions (test → lint → scan → build → deploy)
-│
-├── Dockerfile                        # Multi-stage Docker build
-│                                     #   Stage 1: Install deps + download AI model
-│                                     #   Stage 2: Slim production image (~800MB)
-│
-├── .dockerignore                     # Exclude non-essential files from Docker build
-├── .gitignore                        # Git ignore rules
-├── requirements.txt                  # Python dependencies (all pinned)
-└── README.md                         # This file
+├── argocd/application.yaml           # ArgoCD Application (auto-sync, self-heal, prune)
+├── .github/workflows/
+│   ├── ci-pipeline.yml               # lint → test → scan → build/push → update k8s
+│   └── validate-infra.yml            # kubeconform, terraform validate, actionlint
+├── Dockerfile                        # Multi-stage build, CPU torch, model baked + verified offline
+├── download_model.py                 # Downloads the pinned model revision at build time
+├── requirements.txt                  # Runtime dependencies (pinned)
+├── requirements-dev.txt              # + pytest, httpx, flake8, black (pinned)
+└── pyproject.toml / .flake8          # Tool configuration shared by local runs and CI
 ```
 
 ---
@@ -461,12 +437,11 @@ mlops-sentiment-analyzer/
 
 ### Prerequisites
 
-- Python 3.12+
+- Python 3.12
 - Docker
 - AWS CLI (configured with credentials)
-- Terraform >= 1.7
-- kubectl
-- Helm
+- Terraform >= 1.10
+- kubectl (+ optional [`kubectl-argo-rollouts`](https://argoproj.github.io/argo-rollouts/installation/#kubectl-plugin-installation) plugin)
 
 ### 1. Clone the Repository
 
@@ -478,19 +453,19 @@ cd mlops-sentiment-analyzer
 ### 2. Run the AI App Locally
 
 ```bash
-# Create virtual environment
-python3 -m venv .venv
+python3.12 -m venv .venv
 source .venv/bin/activate
+pip install -r requirements-dev.txt
 
-# Install dependencies
-pip install -r requirements.txt
-
-# Start the API server (model downloads automatically on first run)
+# Start the API server (the pinned model downloads on first run)
 uvicorn app.main:app --host 0.0.0.0 --port 8080
 
-# The API is now running at http://localhost:8080
-# Visit http://localhost:8080/docs for interactive Swagger UI
+# http://localhost:8080       → Web GUI
+# http://localhost:8080/docs  → Swagger UI
 ```
+
+All configuration is read from environment variables (see `app/config.py` and `k8s/config.env`), e.g.
+`RATE_LIMIT_PER_MINUTE=60 API_KEYS=dev-key uvicorn app.main:app --port 8080`.
 
 ### 3. Test a Prediction
 
@@ -509,77 +484,99 @@ curl -X POST http://localhost:8080/predict \
   "model_name": "distilbert/distilbert-base-uncased-finetuned-sst-2-english",
   "model_version": "1.0.0",
   "latency_ms": 12.45,
-  "timestamp": "2026-03-23T14:00:00.000Z"
+  "timestamp": "2026-03-23T14:00:00.000000Z"
 }
 ```
 
-### 4. Run Tests
+### 4. Run Tests & Linters
 
 ```bash
-pytest app/tests/ -v
+pytest -m "not integration"        # unit tests — seconds, no model download
+pytest                             # everything, including the real model
+pytest app/tests/test_unit.py::TestRateLimiter -v   # a single class/test
+black --check app/ download_model.py && flake8 app/ download_model.py
 ```
 
 ### 5. Docker Build & Run
 
 ```bash
 docker build -t mlops-sentiment-analyzer:latest .
-docker run -p 8080:8080 mlops-sentiment-analyzer:latest
+# Same hardening as Kubernetes: read-only root filesystem, writable /tmp only
+docker run --rm -p 8080:8080 --read-only --tmpfs /tmp mlops-sentiment-analyzer:latest
 ```
 
 ### 6. Deploy AWS Infrastructure
 
 ```bash
-cd terraform
+# a) One-time per AWS account: Terraform state bucket + GitHub OIDC provider
+cd terraform/bootstrap
+terraform init && terraform apply
+#    (if the bucket name it prints differs from environments/*/backend.hcl, update those files)
 
-# Initialize Terraform
-terraform init
-
-# Preview what will be created
-terraform plan -var-file=environments/dev/terraform.tfvars
-
-# Create all infrastructure
+# b) The environment (VPC, EKS, ECR, ALB controller, ArgoCD, Argo Rollouts, monitoring)
+cd ..
+terraform init -backend-config=environments/dev/backend.hcl
+terraform plan  -var-file=environments/dev/terraform.tfvars
 terraform apply -var-file=environments/dev/terraform.tfvars
 
-# Connect kubectl to the new EKS cluster
+# c) Connect kubectl and let CI push images (GitHub OIDC role → repo variable)
 aws eks --region ap-south-1 update-kubeconfig --name mlops-sentiment-dev
+gh variable set AWS_ROLE_ARN --body "$(terraform output -raw github_actions_role_arn)"
 ```
+
+> Switching between environments: `terraform init -reconfigure -backend-config=environments/prod/backend.hcl`.
+> Dev and prod have separate state files; prod reuses dev's ECR repository (`create_ecr_repository = false`).
 
 ### 7. Deploy via ArgoCD
 
 ```bash
-# Apply the ArgoCD application (triggers GitOps sync)
+# Register the app with ArgoCD (Terraform installs ArgoCD but not the Application)
 kubectl apply -f argocd/application.yaml
 
-# Get ArgoCD admin password
+# ArgoCD UI → http://localhost:8080 (user: admin)
 kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath="{.data.password}" | base64 -d; echo
+kubectl port-forward -n argocd svc/argocd-server 8080:80
 
-# Access ArgoCD UI
-kubectl port-forward svc/argocd-server -n argocd 8443:443
-# Open https://localhost:8443 → login with admin/<password>
+# Public URL of the app (ALB, ready ~2 minutes after the first sync)
+kubectl get ingress -n mlops sentiment-analyzer -o jsonpath='{.status.loadBalancer.ingress[0].hostname}'; echo
+```
+
+**Optional — require API keys:** the app accepts keys from an optional Secret that is deliberately not in Git:
+
+```bash
+kubectl create secret generic sentiment-analyzer-secrets -n mlops --from-literal=API_KEYS='key-one,key-two'
+kubectl argo rollouts restart sentiment-analyzer -n mlops
 ```
 
 ---
 
 ## 📡 API Endpoints
 
-| Method | Endpoint | Description | Example |
-|--------|----------|-------------|---------|
-| `GET` | `/` | Service info & status | `curl http://localhost:8080/` |
-| `POST` | `/predict` | Analyze sentiment of a single text | See below |
-| `POST` | `/predict/batch` | Batch analysis (up to 32 texts) | See below |
-| `GET` | `/health` | K8s readiness/liveness probe | `curl http://localhost:8080/health` |
-| `GET` | `/model/info` | Model metadata & prediction stats | `curl http://localhost:8080/model/info` |
-| `GET` | `/metrics` | Prometheus metrics (text format) | `curl http://localhost:8080/metrics` |
-| `GET` | `/docs` | Interactive Swagger UI | Open in browser |
-| `GET` | `/redoc` | ReDoc API documentation | Open in browser |
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| `GET` | `/` | Web GUI |
+| `POST` | `/predict` | Sentiment of a single text (≤ 5000 chars) |
+| `POST` | `/predict/batch` | Up to 32 texts in one batched forward pass |
+| `GET` | `/health` | Readiness: `200` once the model is loaded, `503` before |
+| `GET` | `/livez` | Liveness: the process is responsive |
+| `GET` | `/model/info` | Model name, pinned revision, version, device, prediction count |
+| `GET` | `/metrics` | Prometheus metrics (blocked at the ALB, in-cluster only) |
+| `GET` | `/api/info` | Service metadata (incl. whether auth is required) |
+| `GET` | `/docs`, `/redoc` | Interactive API documentation |
+
+**Guards on `/predict*`** (both off by default, configured in `k8s/config.env` / the Secret):
+- **Rate limiting** — `RATE_LIMIT_PER_MINUTE` per client IP per pod → `429` with `Retry-After`
+- **API keys** — when `API_KEYS` is set, requests need an `X-API-Key` header → otherwise `401`
+
+Probes, metrics and docs are never rate limited or authenticated.
 
 ### Web GUI Interface
 
 The project includes an **Interactive Web Dashboard** natively served by the FastAPI application.
-Open your browser to the LoadBalancer's URL or `http://localhost:8080/` to access the sleek, dark-mode GUI.
+Open the ALB hostname or `http://localhost:8080/` to access the dark-mode GUI.
 - Type any sentence into the text box and click **Analyze**.
-- The frontend will utilize native asynchronous hooks to request insights from the `/predict` backend endpoint.
 - Displays inference latency in `ms`, real-time `POSITIVE/NEGATIVE` status, and confidence percentage bars.
+- If the server requires an API key, the GUI asks for it once and remembers it in the browser.
 
 ### Single Prediction via Terminal
 
@@ -587,6 +584,7 @@ Open your browser to the LoadBalancer's URL or `http://localhost:8080/` to acces
 curl -X POST http://localhost:8080/predict \
   -H "Content-Type: application/json" \
   -d '{"text": "This movie was absolutely terrible and a waste of time."}'
+# with API keys enabled, add:  -H "X-API-Key: key-one"
 ```
 
 ```json
@@ -618,13 +616,15 @@ curl -X POST http://localhost:8080/predict/batch \
 {
   "results": [
     {"text": "I love this product!", "sentiment": "POSITIVE", "confidence": 0.9998, "latency_ms": 10.2},
-    {"text": "Worst purchase ever.", "sentiment": "NEGATIVE", "confidence": 0.9996, "latency_ms": 9.8},
-    {"text": "Its okay, nothing special.", "sentiment": "POSITIVE", "confidence": 0.6234, "latency_ms": 10.1}
+    {"text": "Worst purchase ever.", "sentiment": "NEGATIVE", "confidence": 0.9996, "latency_ms": 10.2},
+    {"text": "Its okay, nothing special.", "sentiment": "POSITIVE", "confidence": 0.6234, "latency_ms": 10.2}
   ],
   "total_texts": 3,
-  "total_latency_ms": 30.1
+  "total_latency_ms": 30.7
 }
 ```
+
+Per-text `latency_ms` in a batch is the batch inference time divided by the number of texts.
 
 ---
 
@@ -632,81 +632,131 @@ curl -X POST http://localhost:8080/predict/batch \
 
 ### GitHub Actions Workflow (`.github/workflows/ci-pipeline.yml`)
 
-The CI pipeline runs **5 jobs** in sequence:
-
 | Job | What It Does | Fails If |
 |-----|-------------|----------|
-| 🧪 **Test** | Runs `pytest app/tests/ -v` (24 tests) | Any test fails |
-| 🔍 **Lint** | Runs `flake8` + `black --check` | Code style violations |
-| 🔒 **Security** | Trivy scans codebase for vulnerabilities | CRITICAL/HIGH CVEs found |
-| 🐳 **Build & Push** | Multi-stage Docker build → push to Docker Hub | Build fails or container has vulnerabilities |
-| 🔄 **Update K8s** | Updates image tag in `k8s/deployment.yaml` → Git commit | — |
+| 🔍 **Lint** | `black --check` + `flake8` (versions pinned in `requirements-dev.txt`) | Style violations |
+| 🧪 **Test** | Unit tests with a fake model, then integration tests on the real pinned model (HF cache restored) | Any test fails |
+| 🔒 **Security Scan** | Trivy filesystem scan (vulnerabilities + leaked secrets) | CRITICAL CVE or secret found |
+| 🐳 **Build & Push** | Buildx build with GitHub layer cache → Trivy image scan → push `:<commit-sha>` to ECR (+ Docker Hub if configured) | Build fails or CRITICAL CVE in image |
+| 🔄 **Update K8s** | `kustomize edit set image` in `k8s/` → commit to `main` | Manifests no longer render |
 
-**The last job is the GitOps trigger:** By committing the new image tag to Git, ArgoCD automatically detects the change and deploys it to the cluster.
+Lint, test and scan run in parallel; build waits for all three. **The last job is the GitOps trigger:** ArgoCD sees the new tag in `k8s/kustomization.yaml` and Argo Rollouts starts a canary.
+
+### Validation Workflow (`.github/workflows/validate-infra.yml`)
+
+Runs on any change to `k8s/`, `argocd/`, `terraform/` or workflows: renders the kustomization and validates every manifest (CRDs included) with **kubeconform**, runs `terraform fmt -check` + `validate` on both stacks, and lints workflows with **actionlint**. Nothing touches AWS.
 
 ### Trigger Rules
-- **Runs on:** Push to `main` branch
-- **Skips:** Changes to `*.md`, `docs/`, `terraform/` (no need to rebuild for docs/infra changes)
-- **Build & Push only on:** Direct push to `main` (not on PRs)
+- **CI runs on:** pushes and PRs to `main` (and manual dispatch)
+- **CI skips:** changes only to docs, `k8s/`, `argocd/`, `terraform/` — those are validated by `validate-infra.yml`; ArgoCD applies manifest changes without a rebuild
+- **Build & deploy only on:** `main` (never on PRs)
+- **Concurrency:** runs on `main` queue in order; a new push to a PR cancels its stale run
+- **Re-runs are safe:** if the commit's image already exists in ECR (tags are immutable), the build is skipped
 
 ---
 
 ## ☸️ Kubernetes Deployment Details
 
-### Deployment Configuration
+### Progressive Delivery (Argo Rollouts canary)
+
+```
+new image ─► 25% of pods ─► 2 min ─► analysis ─► 50% ─► 2 min ─► analysis ─► 100%
+                                         │                          │
+                                         └──── fails? ──────────────┴──► automatic rollback
+```
+
+The `AnalysisTemplate` queries Prometheus for the **canary pods only** (by `rollouts-pod-template-hash`):
+
+| Check | Passes When |
+|-------|-------------|
+| Error rate | `< 5%` of the canary's predictions failed |
+| Model ready | every canary pod reports `model_ready == 1` |
+
+```bash
+kubectl argo rollouts get rollout sentiment-analyzer -n mlops --watch
+kubectl argo rollouts promote sentiment-analyzer -n mlops   # skip remaining steps
+kubectl argo rollouts abort sentiment-analyzer -n mlops     # roll back now
+```
+
+### Pod Configuration
 
 | Setting | Value | Why |
 |---------|-------|-----|
-| Replicas | 2 (min) | High availability — always 2 pods running |
-| Strategy | RollingUpdate | Zero-downtime deployments |
-| maxSurge | 1 | Create 1 extra pod during update |
-| maxUnavailable | 0 | Never reduce below desired count during update |
-| CPU Request | 500m | DistilBERT inference is CPU-bound |
-| CPU Limit | 1000m | Prevent noisy neighbor issues |
-| Memory Request | 512Mi | Model weights ~250MB + overhead |
-| Memory Limit | 1Gi | Safety cap for memory leaks |
+| Replicas | owned by the HPA (2–10) | Not set in Git, so ArgoCD never fights the autoscaler |
+| CPU Request / Limit | 500m / 1000m | DistilBERT inference is CPU-bound; `OMP_NUM_THREADS=1` matches the limit |
+| Memory Request / Limit | 1Gi / 1536Mi | PyTorch + model use ~600–800Mi |
+| Security | non-root UID 10001, read-only root FS, no capabilities, seccomp `RuntimeDefault` | Least privilege |
+| Disruptions | `PodDisruptionBudget minAvailable: 1` | Node upgrades never take all pods down |
+| Shutdown | `preStop sleep 10` + ALB readiness gate | No dropped requests during rollouts |
+| Config | `config.env` → hashed ConfigMap | Editing config rolls out new pods automatically |
 
 ### Health Probes
 
-| Probe | Path | Initial Delay | Period | Purpose |
-|-------|------|--------------|--------|---------|
-| **Startup** | `/health` | 10s | 5s (30 retries) | Wait for model download + loading |
-| **Readiness** | `/health` | 30s | 10s | Is model loaded and ready for traffic? |
-| **Liveness** | `/health` | 60s | 15s | Is the container still responsive? |
+| Probe | Path | Purpose |
+|-------|------|---------|
+| **Startup** | `/health` | Up to 3 minutes for the model to load |
+| **Readiness** | `/health` | Only route traffic once the model is loaded |
+| **Liveness** | `/livez` | Restart only if the process itself hangs (never because of a slow model) |
+
+### Traffic
+
+`Ingress` (ALB, `target-type: ip`) → `Service` (ClusterIP) → pods. `/metrics` returns 404 at the ALB.
+For HTTPS, add an ACM certificate ARN to the commented annotations in `k8s/ingress.yaml`.
 
 ### HPA Auto-Scaling
 
 | Metric | Target | Scale Range |
 |--------|--------|-------------|
 | CPU Utilization | 70% | 2 → 10 pods |
-| Memory Utilization | 80% | 2 → 10 pods |
 | Scale Up | +2 pods per 60s | Fast response to traffic spikes |
 | Scale Down | -1 pod per 120s | Slow scale-down (5 min stabilization) |
+
+Memory is intentionally not a scaling signal: model memory is constant regardless of load.
 
 ---
 
 ## 📊 Monitoring & Observability
 
-### Custom AI Metrics (Prometheus)
+### Custom Metrics (Prometheus)
 
 | Metric Name | Type | Description |
 |-------------|------|-------------|
-| `prediction_requests_total` | Counter | Total predictions by sentiment label & status |
-| `prediction_latency_seconds` | Histogram | Inference time distribution (p50, p95, p99) |
-| `prediction_confidence_score` | Histogram | Model confidence score distribution |
-| `prediction_errors_total` | Counter | Inference failures by error type |
-| `model_ready` | Gauge | Model loaded status (1=ready, 0=not ready) |
-| `model_load_time_seconds` | Gauge | Time taken to load model at startup |
-| `request_text_length_chars` | Histogram | Distribution of input text lengths |
-| `batch_request_size` | Gauge | Number of texts in last batch request |
-| `ai_model_info` | Info | Model name, version, task, device |
+| `prediction_requests_total` | Counter | Predictions by sentiment label & status |
+| `prediction_latency_seconds` | Histogram | Model inference time by endpoint |
+| `prediction_confidence_score` | Histogram | Model confidence distribution |
+| `prediction_errors_total` | Counter | Inference / model-load failures |
+| `http_requests_total` | Counter | All requests by method, route template and status |
+| `http_request_duration_seconds` | Histogram | End-to-end latency incl. queueing |
+| `requests_rejected_total` | Counter | Rejections by reason (`rate_limited`, `unauthorized`) |
+| `model_ready` | Gauge | 1 once the model is loaded |
+| `model_load_time_seconds` | Gauge | Model load duration |
+| `request_text_length_chars` | Histogram | Input text length distribution |
+| `batch_request_size` | Gauge | Size of the last batch request |
+| `ai_model_info` | Info | Model name, revision, version, task, device |
 
-### ServiceMonitor Configuration
+### Alerts (`k8s/prometheus-rules.yaml`)
 
-Prometheus automatically discovers and scrapes pods via the `ServiceMonitor`:
-- **Scrape interval:** 15 seconds
-- **Scrape path:** `/metrics`
-- **Target:** All pods with label `app: sentiment-analyzer`
+| Alert | Fires When | Severity |
+|-------|-----------|----------|
+| `SentimentAnalyzerDown` | No healthy scrape target for 5m | critical |
+| `SentimentModelNotReady` | A pod's model isn't loaded for 5m | critical |
+| `SentimentAnalyzerHighErrorRate` | > 5% of requests return 5xx for 5m | critical |
+| `SentimentAnalyzerHighLatency` | p95 inference > 500ms for 10m | warning |
+| `SentimentAnalyzerHPAMaxedOut` | HPA at max replicas for 15m | warning |
+| `SentimentModelConfidenceDrop` | 1h mean confidence < 0.80 (drift signal) | warning |
+| `SentimentModelLowConfidenceShare` | > 25% of predictions have confidence ≤ 0.7 | warning |
+| `SentimentAnalyzerRequestsRejected` | Sustained rate limiting / auth failures | info |
+
+Alerts show in Prometheus/Alertmanager; add an Alertmanager receiver (Slack, PagerDuty, email) to get notified.
+
+### Grafana Dashboard
+
+`k8s/dashboards/sentiment-analyzer.json` is deployed as a ConfigMap and loaded automatically ("MLOps Sentiment Analyzer"): throughput, error rate, p50/p95/p99 latency, confidence heatmap and drift, HPA replicas, pod CPU/memory, rejections.
+
+```bash
+kubectl port-forward -n monitoring svc/monitoring-grafana 3000:80   # http://localhost:3000
+cd terraform && terraform output -raw grafana_admin_password          # user: admin
+```
 
 ---
 
@@ -716,29 +766,32 @@ Prometheus automatically discovers and scrapes pods via the `ServiceMonitor`:
 
 | Resource | Terraform File | Purpose |
 |----------|---------------|---------|
-| VPC + Subnets | `vpc.tf` | Network foundation (2 AZs, public + private subnets) |
-| NAT Gateway | `vpc.tf` | Private subnet internet access (ECR image pulls) |
-| EKS Cluster | `eks.tf` | Managed Kubernetes v1.31 control plane |
-| Node Group | `eks.tf` | Worker EC2 instances (t3.medium, AL2023 AMI) |
-| EBS CSI Driver | `eks.tf` | Persistent volume support via IRSA |
-| ECR Repository | `ecr.tf` | Docker image registry (scan-on-push, lifecycle policies) |
+| State bucket + GitHub OIDC provider | `bootstrap/main.tf` | One-time account setup |
+| VPC + Subnets + NAT | `vpc.tf` | 2 AZs; subnets derived from `vpc_cidr` |
+| EKS Cluster + Node Group | `eks.tf` | Kubernetes 1.35, AL2023 nodes, EBS CSI via IRSA |
+| ECR Repository | `ecr.tf` | Immutable tags, scan-on-push, keeps last 30 images |
 | S3 Bucket | `s3.tf` | Model artifact storage (versioned, encrypted, private) |
-| ArgoCD | `argocd.tf` | GitOps controller (Helm chart v7.7.12) |
-| Prometheus + Grafana | `monitoring.tf` | Monitoring stack (kube-prometheus-stack v68.4.0) |
+| AWS Load Balancer Controller | `alb-controller.tf` | ALB for the Ingress (IRSA, official IAM policy) |
+| Argo Rollouts | `argo-rollouts.tf` | Canary controller |
+| ArgoCD | `argocd.tf` | GitOps controller (ClusterIP; port-forward to access) |
+| Prometheus + Grafana + Alertmanager | `monitoring.tf` | Random Grafana password, picks up app rules & dashboard |
+| GitHub Actions CI role | `github-oidc.tf` | OIDC, `main` branch only, ECR push only |
 
 ### Environment Configurations
 
 | Setting | Dev | Prod |
 |---------|-----|------|
 | Cluster Name | `mlops-sentiment-dev` | `mlops-sentiment-prod` |
-| Instance Type | t3.medium (4GB RAM) | t3.large (8GB RAM) |
-| Min Nodes | 1 | 2 |
-| Max Nodes | 3 | 5 |
-| Desired Nodes | 2 | 3 |
+| Instance Type | m7i-flex.large (8GB RAM) | m7i-flex.xlarge (16GB RAM) |
+| Min / Desired / Max Nodes | 1 / 2 / 3 | 2 / 3 / 5 |
 | VPC CIDR | 10.0.0.0/16 | 10.1.0.0/16 |
- 
- ---
- 
+| State key | `dev/terraform.tfstate` | `prod/terraform.tfstate` |
+| Owns ECR repo + CI role | yes | no (reuses dev's images) |
+
+Set `expose_dashboards_publicly = true` to give ArgoCD and Grafana public load balancers instead of port-forwarding.
+
+---
+
 ## ✅ Project Success & Validation
 
 ### 🟢 Automated CI/CD Pipeline
@@ -779,34 +832,38 @@ Infrastructure-as-Code (Terraform) managed policies for container rotation and t
 
 ---
 
-## 🔑 GitHub Secrets Configuration
+## 🔑 GitHub Actions Setup
 
+CI authenticates to AWS with **OIDC** — no AWS keys are stored in GitHub.
 Set these in your GitHub repo → Settings → Secrets and variables → Actions:
 
-| Secret Name | Description | Where to Get |
-|-------------|-------------|-------------- |
-| `AWS_ACCESS_KEY_ID` | AWS IAM access key | AWS Console → IAM → Users → Security Credentials |
-| `AWS_SECRET_ACCESS_KEY` | AWS IAM secret key | Same as above |
-| `DOCKERHUB_USERNAME` | Docker Hub username | Your Docker Hub account |
-| `DOCKERHUB_TOKEN` | Docker Hub access token | Docker Hub → Account Settings → Security → New Access Token |
+| Name | Kind | Description |
+|------|------|-------------|
+| `AWS_ROLE_ARN` | **Variable** | `terraform output -raw github_actions_role_arn` (or `gh variable set AWS_ROLE_ARN --body ...`) |
+| `DOCKERHUB_USERNAME` | Secret (optional) | Also publish images to Docker Hub |
+| `DOCKERHUB_TOKEN` | Secret (optional) | Docker Hub → Account Settings → Security → New Access Token |
+
+The role can only be assumed by workflows running on `main` of `github_repository` (a Terraform variable) and can only push to the app's ECR repository. Old `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` secrets are no longer used — delete them and deactivate the IAM user's keys.
 
 ---
 
 ## 🧹 Cleanup
 
 ```bash
-# Remove ArgoCD application (stops managing K8s resources)
+# 1. Remove the app FIRST so the controller deletes the ALB it created
+#    (an orphaned ALB blocks VPC deletion)
 kubectl delete -f argocd/application.yaml
-
-# Delete all K8s resources in mlops namespace
 kubectl delete namespace mlops
+kubectl get ingress -A   # wait until nothing is listed
 
-# Destroy all AWS infrastructure
+# 2. Destroy the environment
 cd terraform
 terraform destroy -var-file=environments/dev/terraform.tfvars
 ```
 
-> ⚠️ **Important:** Always destroy Terraform resources when not in use to avoid unexpected AWS charges. EKS costs ~$0.10/hour + EC2 node costs.
+The bootstrap stack (state bucket, OIDC provider) costs ~nothing and is normally kept; its bucket has `prevent_destroy` set.
+
+> ⚠️ **Important:** Always destroy Terraform resources when not in use to avoid unexpected AWS charges. EKS costs ~$0.10/hour + EC2 nodes + NAT gateway + ALB.
 
 ---
 

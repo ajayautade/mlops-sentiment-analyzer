@@ -1,0 +1,63 @@
+# ==============================================================================
+# AnalysisTemplate — automated canary checks for the Rollout
+# ==============================================================================
+#
+# Run by rollout.yaml at each canary step. Queries Prometheus for metrics of
+# the CANARY pods only (selected by their rollouts-pod-template-hash label,
+# which service-monitor.yaml copies onto every scraped series).
+#
+#   error-rate : share of canary predictions that errored must stay < 5%
+#   model-ready: every canary pod must report model_ready == 1
+#
+# Each metric is measured 3 times, 30s apart; one failure aborts the rollout
+# and Argo Rollouts scales the canary away, leaving the stable version serving.
+#
+# With no traffic the error rate evaluates to 0, so a quiet canary passes.
+#
+# ==============================================================================
+
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: sentiment-analyzer-canary
+  namespace: mlops
+  labels:
+    app: sentiment-analyzer
+spec:
+  args:
+    - name: canary-hash
+    - name: prometheus-address
+      value: http://monitoring-kube-prometheus-prometheus.monitoring.svc.cluster.local:9090
+  metrics:
+    - name: error-rate
+      interval: 30s
+      count: 3
+      failureLimit: 0
+      successCondition: result[0] < 0.05
+      provider:
+        prometheus:
+          address: "{{args.prometheus-address}}"
+          query: |
+            (
+              sum(rate(prediction_requests_total{namespace="mlops", status="error", rollouts_pod_template_hash="{{args.canary-hash}}"}[2m]))
+              or vector(0)
+            )
+            /
+            clamp_min(
+              (
+                sum(rate(prediction_requests_total{namespace="mlops", rollouts_pod_template_hash="{{args.canary-hash}}"}[2m]))
+                or vector(0)
+              ),
+              1e-9
+            )
+
+    - name: model-ready
+      interval: 30s
+      count: 3
+      failureLimit: 0
+      successCondition: result[0] == 1
+      provider:
+        prometheus:
+          address: "{{args.prometheus-address}}"
+          query: |
+            min(model_ready{namespace="mlops", rollouts_pod_template_hash="{{args.canary-hash}}"}) or vector(0)

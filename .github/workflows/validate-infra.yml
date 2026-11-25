@@ -1,0 +1,100 @@
+# ==============================================================================
+# Validate Infrastructure — manifests, Terraform, and workflow files
+# ==============================================================================
+# Runs on changes to k8s/, argocd/, terraform/ or any workflow. Catches broken
+# manifests BEFORE ArgoCD tries to sync them from main, and broken Terraform
+# before anyone runs `apply`. Never touches AWS or the cluster.
+# ==============================================================================
+
+name: Validate Infrastructure
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "k8s/**"
+      - "argocd/**"
+      - "terraform/**"
+      - ".github/workflows/**"
+  pull_request:
+    branches: [main]
+    paths:
+      - "k8s/**"
+      - "argocd/**"
+      - "terraform/**"
+      - ".github/workflows/**"
+  workflow_dispatch:
+
+concurrency:
+  group: validate-infra-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  KUBECONFORM_VERSION: v0.6.7
+  KUBERNETES_VERSION: 1.35.0 # Keep in step with terraform cluster_version
+
+jobs:
+  manifests:
+    name: ☸️ Kubernetes manifests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Render kustomization
+        run: kubectl kustomize k8s > rendered.yaml
+
+      - name: Install kubeconform (checksum-verified)
+        run: |
+          base="https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}"
+          curl -sSfLO "${base}/kubeconform-linux-amd64.tar.gz"
+          curl -sSfLO "${base}/CHECKSUMS"
+          grep ' kubeconform-linux-amd64.tar.gz$' CHECKSUMS | sha256sum -c -
+          tar xzf kubeconform-linux-amd64.tar.gz kubeconform
+
+      # CRDs (Rollout, AnalysisTemplate, ServiceMonitor, PrometheusRule,
+      # ArgoCD Application) are validated against the community CRD catalog.
+      - name: Validate schemas
+        run: |
+          ./kubeconform -strict -summary \
+            -kubernetes-version "${KUBERNETES_VERSION}" \
+            -schema-location default \
+            -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
+            rendered.yaml argocd/application.yaml
+
+  terraform:
+    name: 🏗️ Terraform
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        dir: [terraform, terraform/bootstrap]
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.15.5"
+          terraform_wrapper: false
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff
+
+      - name: terraform init (no backend)
+        run: terraform init -backend=false -input=false
+
+      - name: terraform validate
+        run: terraform validate
+
+  workflows:
+    name: ⚙️ Workflow lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: actionlint
+        run: docker run --rm -v "$PWD:/repo" --workdir /repo rhysd/actionlint:1.7.12 -color

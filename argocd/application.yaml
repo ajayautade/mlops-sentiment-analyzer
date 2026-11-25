@@ -9,12 +9,17 @@
 #
 # HOW THE GITOPS FLOW WORKS:
 #   1. GitHub Actions CI builds a new Docker image and pushes to ECR
-#   2. CI updates the image tag in k8s/deployment.yaml and commits to Git
+#   2. CI updates the image tag in k8s/kustomization.yaml and commits to Git
 #   3. ArgoCD (running on the EKS cluster) polls this GitHub repo every ~3 min
-#   4. ArgoCD detects the change in k8s/deployment.yaml
+#   4. ArgoCD detects the change and renders k8s/ with Kustomize
 #   5. ArgoCD compares desired state (Git) vs actual state (cluster)
 #   6. ArgoCD automatically applies the difference (sync)
-#   7. Kubernetes performs a rolling update → zero-downtime deployment!
+#   7. Argo Rollouts runs a canary with automated analysis → promote or roll back
+#
+# PREREQUISITE:
+#   `terraform apply` must have finished first — it installs the CRDs this app
+#   uses (Rollout, AnalysisTemplate, ServiceMonitor, PrometheusRule) and the
+#   AWS Load Balancer Controller that serves the Ingress.
 #
 # KEY CONCEPTS:
 #   - "Single Source of Truth": Git is the ONLY place where the desired
@@ -55,7 +60,7 @@ spec:
   source:
     repoURL: https://github.com/ajayautade/mlops-sentiment-analyzer.git
     targetRevision: main         # Branch to watch
-    path: k8s                     # Directory containing all K8s manifests
+    path: k8s                     # Kustomize directory (kustomization.yaml is auto-detected)
 
   # ──────────── Destination: EKS Cluster ────────────
   # Where to deploy the manifests.

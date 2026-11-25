@@ -21,6 +21,20 @@ PREDICTION_ERRORS_TOTAL = Counter(
     labelnames=["error_type"],
 )
 
+# All HTTP requests, by route template (not raw path, to bound cardinality)
+HTTP_REQUESTS_TOTAL = Counter(
+    "http_requests_total",
+    "Total HTTP requests handled",
+    labelnames=["method", "route", "status"],
+)
+
+# Requests refused before reaching the model (auth / rate limiting)
+REQUESTS_REJECTED_TOTAL = Counter(
+    "requests_rejected_total",
+    "Requests rejected by API key auth or rate limiting",
+    labelnames=["reason"],
+)
+
 
 # ──────────────────────── Histograms ────────────────────────
 
@@ -30,6 +44,14 @@ PREDICTION_LATENCY_SECONDS = Histogram(
     "Time spent on model inference",
     labelnames=["endpoint"],
     buckets=(0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0),
+)
+
+# End-to-end HTTP latency (includes queueing behind the inference lock)
+HTTP_REQUEST_DURATION_SECONDS = Histogram(
+    "http_request_duration_seconds",
+    "HTTP request duration",
+    labelnames=["method", "route"],
+    buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0),
 )
 
 # Request size (number of characters in input text)

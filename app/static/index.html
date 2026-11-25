@@ -191,6 +191,19 @@
         const confidenceBar = document.getElementById('confidence-bar');
         const timestamp = document.getElementById('timestamp');
 
+        // API key storage (only used when the server has API_KEYS configured).
+        // Storage can be unavailable (private mode), so never let it throw.
+        const API_KEY_STORAGE = 'sentiment-api-key';
+        const getApiKey = () => {
+            try { return localStorage.getItem(API_KEY_STORAGE); } catch { return null; }
+        };
+        const setApiKey = (key) => {
+            try {
+                if (key) localStorage.setItem(API_KEY_STORAGE, key);
+                else localStorage.removeItem(API_KEY_STORAGE);
+            } catch { /* ignore */ }
+        };
+
         form.addEventListener('submit', async (e) => {
             e.preventDefault();
             const textToAnalyze = input.value.trim();
@@ -209,14 +222,41 @@
             confidenceBar.style.width = '0%';
 
             try {
-                // Call actual FastAPI endpoints
-                const response = await fetch('/predict', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ text: textToAnalyze })
-                });
+                // Call actual FastAPI endpoints (with the saved API key, if the
+                // server requires one)
+                const callPredict = () => {
+                    const headers = { 'Content-Type': 'application/json' };
+                    const key = getApiKey();
+                    if (key) headers['X-API-Key'] = key;
+                    return fetch('/predict', {
+                        method: 'POST',
+                        headers,
+                        body: JSON.stringify({ text: textToAnalyze })
+                    });
+                };
 
-                if(!response.ok) throw new Error("API Request Failed");
+                let response = await callPredict();
+
+                if (response.status === 401) {
+                    const key = window.prompt("This API requires an API key. Enter it to continue:");
+                    if (!key) throw new Error("An API key is required.");
+                    setApiKey(key.trim());
+                    response = await callPredict();
+                    if (response.status === 401) {
+                        setApiKey(null);
+                        throw new Error("That API key was rejected.");
+                    }
+                }
+
+                if (response.status === 429) {
+                    const wait = response.headers.get('Retry-After') || 'a few';
+                    throw new Error(`Too many requests. Please try again in ${wait} seconds.`);
+                }
+
+                if(!response.ok) {
+                    const body = await response.json().catch(() => ({}));
+                    throw new Error(typeof body.detail === 'string' ? body.detail : `Request failed (HTTP ${response.status})`);
+                }
 
                 const data = await response.json();
                 
@@ -254,7 +294,7 @@
 
             } catch (error) {
                 console.error("Error calling predict endpoint: ", error);
-                alert("Error: " + error.message + "\nAre you sure you aren't looking at a cached page?");
+                alert("Error: " + error.message);
             } finally {
                 // Reset Button State
                 submitBtn.disabled = false;

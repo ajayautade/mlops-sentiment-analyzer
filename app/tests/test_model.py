@@ -1,10 +1,12 @@
 """
-Unit tests for the AI model loading and inference logic.
-Tests the SentimentModel class directly without the FastAPI layer.
+Integration tests for the AI model loading and inference logic.
+Loads the real HuggingFace model (network or a warm HF cache required).
 """
 
 import pytest
 from app.model import SentimentModel, SUPPORTED_LABELS
+
+pytestmark = pytest.mark.integration
 
 
 @pytest.fixture(scope="module")
@@ -27,12 +29,14 @@ class TestModelLoading:
 
     def test_model_device_is_set(self, sentiment_model):
         device = sentiment_model.device
-        assert device in ["cpu", "cuda", "mps"]
+        assert device.split(":")[0] in [
+            "cpu",
+            "cuda",
+            "mps",
+        ]  # e.g. "mps:0" on Apple Silicon
 
-    def test_model_is_singleton(self):
-        model1 = SentimentModel()
-        model2 = SentimentModel()
-        assert model1 is model2
+    def test_model_loads_pinned_revision(self, sentiment_model):
+        assert len(sentiment_model.settings.model_revision) == 40
 
 
 # ──────────────────────── Single Prediction ────────────────────────

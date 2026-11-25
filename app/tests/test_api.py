@@ -1,12 +1,14 @@
 """
 API endpoint tests for the MLOps Sentiment Analyzer.
-Uses FastAPI's TestClient (backed by httpx) for integration testing.
+Uses FastAPI's TestClient against the real model (integration tests).
 """
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
+
+pytestmark = pytest.mark.integration
 
 
 @pytest.fixture(scope="module")

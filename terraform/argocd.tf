@@ -18,9 +18,11 @@ resource "helm_release" "argocd" {
   timeout = 600
 
   # ArgoCD Server configuration
+  # Internal by default; reach the UI with:
+  #   kubectl port-forward -n argocd svc/argocd-server 8080:80
   set {
     name  = "server.service.type"
-    value = "LoadBalancer"
+    value = var.expose_dashboards_publicly ? "LoadBalancer" : "ClusterIP"
   }
 
   # Disable TLS on ArgoCD server (we'll use AWS ALB for TLS termination)

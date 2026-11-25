@@ -44,6 +44,12 @@ spec:
     matchLabels:
       app: sentiment-analyzer
 
+  # Copy the Argo Rollouts pod-template hash onto every scraped series (as
+  # `rollouts_pod_template_hash`) so the canary analysis can query only the
+  # canary pods' metrics.
+  podTargetLabels:
+    - rollouts-pod-template-hash
+
   # Define what to scrape
   endpoints:
     - port: http               # Must match the port name in service.yaml (name: http)

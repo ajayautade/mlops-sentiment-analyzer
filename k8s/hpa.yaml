@@ -8,7 +8,7 @@
 #   inference traffic can spike unpredictably.
 #
 # HOW IT WORKS:
-#   1. HPA monitors CPU and memory metrics of the sentiment-analyzer pods
+#   1. HPA monitors CPU usage of the sentiment-analyzer pods (the Rollout)
 #   2. If average CPU > 70% across all pods → scale UP (add more pods)
 #   3. If average CPU < 70% for 5 minutes → scale DOWN (remove pods)
 #   4. Scale range: minimum 2 pods, maximum 10 pods
@@ -17,7 +17,8 @@
 #   - minReplicas: 2 → Always have 2 pods for high availability
 #   - maxReplicas: 10 → Cap to prevent runaway costs
 #   - CPU target 70% → Leave headroom for inference spikes
-#   - Memory target 80% → AI models use a lot of memory, so higher threshold
+#   - No memory target → model memory is constant (~700Mi) regardless of
+#     load, so a memory target would just pin the HPA at a high replica count
 #   - Scale up fast (60s) → Quickly handle traffic spikes
 #   - Scale down slow (300s) → Avoid thrashing (scaling up/down repeatedly)
 #
@@ -37,10 +38,10 @@ metadata:
   labels:
     app: sentiment-analyzer
 spec:
-  # Which Deployment to scale
+  # Scale the Argo Rollout (it implements the scale subresource)
   scaleTargetRef:
-    apiVersion: apps/v1
-    kind: Deployment
+    apiVersion: argoproj.io/v1alpha1
+    kind: Rollout
     name: sentiment-analyzer
 
   # Scale range: always have at least 2 pods, never more than 10
@@ -58,16 +59,6 @@ spec:
         target:
           type: Utilization
           averageUtilization: 70
-
-    # Metric 2: Memory Utilization
-    # When average memory exceeds 80%, add more pods
-    # AI models consume significant memory; this catches memory pressure
-    - type: Resource
-      resource:
-        name: memory
-        target:
-          type: Utilization
-          averageUtilization: 80
 
   # ──────── Scaling Behavior ────────
   behavior:

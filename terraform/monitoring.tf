@@ -21,21 +21,30 @@ resource "helm_release" "monitoring" {
 
   # ──────────── Grafana Configuration ────────────
 
-  # Expose Grafana via LoadBalancer (for demo; use Ingress in production)
+  # Internal by default; reach it with:
+  #   kubectl port-forward -n monitoring svc/monitoring-grafana 3000:80
   set {
     name  = "grafana.service.type"
-    value = "LoadBalancer"
+    value = var.expose_dashboards_publicly ? "LoadBalancer" : "ClusterIP"
   }
 
-  # Default admin credentials (change in production!)
+  # Random admin password, kept out of the repo:
+  #   terraform output -raw grafana_admin_password
   set {
     name  = "grafana.adminUser"
     value = "admin"
   }
 
-  set {
+  set_sensitive {
     name  = "grafana.adminPassword"
-    value = "admin"
+    value = random_password.grafana_admin.result
+  }
+
+  # Load dashboards from ConfigMaps labelled grafana_dashboard=1 in ANY
+  # namespace (the app ships its dashboard from k8s/dashboards/)
+  set {
+    name  = "grafana.sidecar.dashboards.searchNamespace"
+    value = "ALL"
   }
 
   # ──────────── Prometheus Configuration ────────────
@@ -43,6 +52,12 @@ resource "helm_release" "monitoring" {
   # Enable pod monitors for scraping our AI app /metrics endpoint
   set {
     name  = "prometheus.prometheusSpec.podMonitorSelectorNilUsesHelmValues"
+    value = "false"
+  }
+
+  # Pick up PrometheusRule alerts from any namespace (k8s/prometheus-rules.yaml)
+  set {
+    name  = "prometheus.prometheusSpec.ruleSelectorNilUsesHelmValues"
     value = "false"
   }
 
@@ -63,4 +78,9 @@ resource "helm_release" "monitoring" {
   }
 
   depends_on = [module.eks]
+}
+
+resource "random_password" "grafana_admin" {
+  length  = 24
+  special = false
 }

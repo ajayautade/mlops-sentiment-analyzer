@@ -1,5 +1,6 @@
 # ──────────────────────────────────────────────────────────────
-# MLOps Sentiment Analyzer — Python Dependencies
+# MLOps Sentiment Analyzer — Runtime Dependencies
+# (dev/test tools live in requirements-dev.txt)
 # ──────────────────────────────────────────────────────────────
 # All versions pinned for reproducibility & compatibility.
 # Python 3.12 compatible. Last verified: March 2026.
@@ -19,10 +20,6 @@ pydantic==2.10.6
 
 # Monitoring
 prometheus-client==0.21.1
-
-# Testing
-pytest==8.3.5
-httpx==0.28.1
 
 # Utilities
 python-multipart==0.0.20
