@@ -1,5 +1,8 @@
 # 🤖 MLOps Sentiment Analyzer — End-to-End AI DevOps Pipeline
 
+> **Write-up:** [how this project is built, decision by decision](https://ajayautade.com/projects/mlops-sentiment-analyzer) · **Related:** [Shrinking a PyTorch Docker image with a multi-stage build](https://ajayautade.com/blog/shrink-ml-docker-image-multi-stage-build)
+
+
 > Production-grade MLOps pipeline deploying a HuggingFace AI model on **AWS EKS** with **ArgoCD GitOps**, **Terraform IaC**, **Docker**, **GitHub Actions CI/CD**, and **Prometheus/Grafana monitoring**.
 
 ![Architecture](https://img.shields.io/badge/Architecture-MLOps-blue)
